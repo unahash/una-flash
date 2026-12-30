@@ -324,20 +324,12 @@ impl Mobile {
         }
     }
 
-    pub fn run(
+    fn prepare_ssh_files(
         &self,
-        op: Operation,
-        form: Form,
-        token: Option<String>,
-        mut progress: impl FnMut(&str),
-    ) -> Result<serde_json::Value> {
-        progress("Чтение выбранных документов…");
-        let imports = self.cache.join("una-flash-input");
-        fs::create_dir_all(&imports)?;
-        let tmp = tempfile::Builder::new()
-            .prefix("job-")
-            .tempdir_in(&imports)?;
-        let path = |name| tmp.path().join(name);
+        form: &Form,
+        tmp: &Path,
+    ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+        let path = |name| tmp.join(name);
         let identity_file = if !form.identity.location.trim().is_empty() {
             if form.identity.location.starts_with("content://") {
                 let dst = path("key");
@@ -368,6 +360,48 @@ impl Mobile {
         } else {
             None
         };
+        Ok((identity_file, known_hosts))
+    }
+
+    pub fn reboot(&self, form: Form) -> Result<serde_json::Value> {
+        let imports = self.cache.join("una-flash-input");
+        fs::create_dir_all(&imports)?;
+        let tmp = tempfile::Builder::new()
+            .prefix("reboot-")
+            .tempdir_in(&imports)?;
+        let (identity_file, known_hosts) = self.prepare_ssh_files(&form, tmp.path())?;
+        una_flash_core::reboot_controller(&Request {
+            action: Action::Status,
+            host: form.host.trim().into(),
+            port: form.port.trim().parse()?,
+            username: form.username.trim().into(),
+            password: (!form.password.is_empty()).then(|| form.password.as_str().to_owned()),
+            firmware: PathBuf::new(),
+            known_hosts,
+            identity_file,
+            sha256: String::new(),
+            confirm: None,
+            backup_dir: PathBuf::new(),
+            passphrase: (!form.passphrase.is_empty()).then(|| form.passphrase.as_str().to_owned()),
+            allow_unsigned_local: false,
+        })
+    }
+
+    pub fn run(
+        &self,
+        op: Operation,
+        form: Form,
+        token: Option<String>,
+        mut progress: impl FnMut(&str),
+    ) -> Result<serde_json::Value> {
+        progress("Чтение выбранных документов…");
+        let imports = self.cache.join("una-flash-input");
+        fs::create_dir_all(&imports)?;
+        let tmp = tempfile::Builder::new()
+            .prefix("job-")
+            .tempdir_in(&imports)?;
+        let path = |name| tmp.path().join(name);
+        let (identity_file, known_hosts) = self.prepare_ssh_files(&form, tmp.path())?;
         let firmware_path = if form.firmware.location.starts_with("content://") {
             let dst = path("firmware.zip");
             self.copy(&form.firmware.location, &dst, 96 * 1024 * 1024)?;

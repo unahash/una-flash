@@ -63,6 +63,9 @@ impl fmt::Debug for Request {
 }
 
 pub(crate) trait Transport {
+    fn ensure_connected(&mut self) -> Result<()> {
+        Ok(())
+    }
     fn run_raw(&mut self, command: &str, data: &[u8], timeout: Duration) -> Result<Vec<u8>>;
     fn trust(&self) -> &str;
     fn host_key_fingerprint(&self) -> Option<&str> {
@@ -136,4 +139,14 @@ pub fn execute(req: &Request, progress: impl FnMut(&str)) -> Result<Value> {
     )?;
     let mut ssh = ssh::NativeSsh::new(req)?;
     transaction::operate(req, &host, &mut ssh, &release, progress)
+}
+
+/// Send a safe reboot command over SSH using the same host, auth, and host-key verification
+/// rules as `execute`. Treats immediate SSH channel EOF/disconnect after sending the command
+/// as success while surfacing genuine connection, authentication, and host-key errors.
+pub fn reboot_controller(req: &Request) -> Result<Value> {
+    let _host = hostname(&req.host)?;
+    ensure!(req.port != 0, "Invalid SSH port");
+    let mut ssh = ssh::NativeSsh::new(req)?;
+    transaction::reboot_with_transport(&mut ssh)
 }

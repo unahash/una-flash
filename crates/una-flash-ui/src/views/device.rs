@@ -366,6 +366,37 @@ impl Flasher {
                     )
                     .wrap(),
                 );
+                if self.reboot_available {
+                    ui.add_space(10.0);
+                    let mut trigger_reboot = false;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if self.reboot_busy {
+                            ui.spinner();
+                            ui.add_enabled(
+                                false,
+                                theme::primary_button_sized(s.rebooting_asic, 30.0),
+                            );
+                        } else if self.reboot_sent {
+                            ui.add_enabled(false, theme::compact_button(s.reboot_sent_btn));
+                        } else if ui
+                            .add(theme::primary_button_sized(s.reboot_asic, 30.0))
+                            .clicked()
+                        {
+                            trigger_reboot = true;
+                        }
+                    });
+                    if let Some(ref err) = self.reboot_error {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(err).color(theme::CRIMSON).size(11.5))
+                                .wrap(),
+                        );
+                    }
+                    if trigger_reboot {
+                        self.start_reboot(ctx);
+                    }
+                }
             });
         } else if self.busy {
             theme::surface_frame().show(ui, |ui| {

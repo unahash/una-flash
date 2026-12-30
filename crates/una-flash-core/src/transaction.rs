@@ -306,6 +306,34 @@ pub(crate) fn operate(
     Ok(result)
 }
 
+pub(crate) const REBOOT_COMMAND: &str = "sh -c 'sync && (sleep 1; /sbin/reboot >/dev/null 2>&1 || /bin/busybox reboot >/dev/null 2>&1 || reboot >/dev/null 2>&1 || /bin/busybox reboot -f >/dev/null 2>&1) >/dev/null 2>&1 </dev/null &'";
+
+fn is_reboot_disconnect_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("ssh channel closed before exit status")
+        || msg.contains("channel closed")
+        || msg.contains("connection closed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("disconnect")
+}
+
+pub(crate) fn reboot_with_transport(transport: &mut impl Transport) -> Result<Value> {
+    transport.ensure_connected()?;
+    let disconnected = match transport.run_raw(REBOOT_COMMAND, &[], Duration::from_secs(10)) {
+        Ok(_) => false,
+        Err(err) if is_reboot_disconnect_error(&err) => true,
+        Err(err) => return Err(err),
+    };
+    Ok(json!({
+        "status": "reboot_sent",
+        "disconnected": disconnected,
+        "host_key_fingerprint": transport.host_key_fingerprint(),
+        "host_key_mode": if transport.is_tofu() { "tofu" } else { "pinned" },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +618,105 @@ mod tests {
             .commands
             .iter()
             .any(|c| c.starts_with("/bin/sh -c ") && c.contains("command -v nohup")));
+    }
+
+    struct RebootMock {
+        connect_err: Option<String>,
+        run_err: Option<String>,
+        commands: Vec<String>,
+    }
+
+    impl Transport for RebootMock {
+        fn trust(&self) -> &str {
+            "SHA256:test"
+        }
+
+        fn host_key_fingerprint(&self) -> Option<&str> {
+            Some("SHA256:test")
+        }
+
+        fn is_tofu(&self) -> bool {
+            true
+        }
+
+        fn ensure_connected(&mut self) -> Result<()> {
+            if let Some(ref msg) = self.connect_err {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
+
+        fn run_raw(&mut self, command: &str, _data: &[u8], _timeout: Duration) -> Result<Vec<u8>> {
+            self.commands.push(command.to_owned());
+            if let Some(ref msg) = self.run_err {
+                bail!("{msg}");
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn reboot_succeeds_cleanly() {
+        let mut mock = RebootMock {
+            connect_err: None,
+            run_err: None,
+            commands: Vec::new(),
+        };
+        let res = reboot_with_transport(&mut mock).unwrap();
+        assert_eq!(res["status"], "reboot_sent");
+        assert_eq!(res["disconnected"], false);
+        assert_eq!(res["host_key_mode"], "tofu");
+        assert_eq!(mock.commands, vec![REBOOT_COMMAND]);
+    }
+
+    #[test]
+    fn reboot_treats_eof_or_disconnect_as_success() {
+        for msg in [
+            "SSH channel closed before exit status",
+            "connection reset by peer",
+            "Broken pipe",
+            "Unexpected EOF during read",
+            "remote host disconnected",
+        ] {
+            let mut mock = RebootMock {
+                connect_err: None,
+                run_err: Some(msg.into()),
+                commands: Vec::new(),
+            };
+            let res = reboot_with_transport(&mut mock).unwrap();
+            assert_eq!(res["status"], "reboot_sent", "for error: {msg}");
+            assert_eq!(res["disconnected"], true, "for error: {msg}");
+            assert_eq!(mock.commands, vec![REBOOT_COMMAND]);
+        }
+    }
+
+    #[test]
+    fn reboot_surfaces_auth_host_key_and_command_errors() {
+        let mut auth_mock = RebootMock {
+            connect_err: Some("Controller rejected the SSH username or password".into()),
+            run_err: None,
+            commands: Vec::new(),
+        };
+        let err = reboot_with_transport(&mut auth_mock).unwrap_err();
+        assert!(err.to_string().contains("rejected"));
+        assert!(auth_mock.commands.is_empty());
+
+        let mut hostkey_mock = RebootMock {
+            connect_err: Some("SSH connection or host-key verification failed".into()),
+            run_err: None,
+            commands: Vec::new(),
+        };
+        let err = reboot_with_transport(&mut hostkey_mock).unwrap_err();
+        assert!(err.to_string().contains("host-key"));
+        assert!(hostkey_mock.commands.is_empty());
+
+        let mut cmd_mock = RebootMock {
+            connect_err: None,
+            run_err: Some("Controller command failed (127): reboot: not found".into()),
+            commands: Vec::new(),
+        };
+        let err = reboot_with_transport(&mut cmd_mock).unwrap_err();
+        assert!(err.to_string().contains("127"));
+        assert_eq!(cmd_mock.commands, vec![REBOOT_COMMAND]);
     }
 }

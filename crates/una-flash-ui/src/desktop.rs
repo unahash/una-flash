@@ -17,6 +17,11 @@ pub fn run(
     Ok(serde_json::to_value(result)?)
 }
 
+pub fn reboot(form: Form) -> Result<Value> {
+    let req = build_connection_request(Action::Status, &form, None)?;
+    una_flash_core::reboot_controller(&req)
+}
+
 fn default_backup_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -51,6 +56,10 @@ fn build_request(op: Operation, form: &Form, token: Option<String>) -> Result<Re
         Operation::Install => Action::Install,
         Operation::Status => Action::Status,
     };
+    build_connection_request(action, form, token)
+}
+
+fn build_connection_request(action: Action, form: &Form, token: Option<String>) -> Result<Request> {
     let port = form
         .port
         .trim()

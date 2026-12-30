@@ -55,6 +55,7 @@ pub(crate) enum AxeCatalogState {
 pub(crate) enum Event {
     Progress(String),
     Done(Operation, Result<Value>),
+    RebootDone(Result<Value>),
     CatalogLoaded(Result<(CatalogV1, CatalogV2, FlashReleases)>),
     DownloadProgress {
         id: String,
@@ -135,6 +136,10 @@ pub(crate) struct Flasher {
     pub(crate) error: bool,
     pub(crate) active_stage: Option<usize>,
     pub(crate) stage_completed: bool,
+    pub(crate) reboot_available: bool,
+    pub(crate) reboot_busy: bool,
+    pub(crate) reboot_sent: bool,
+    pub(crate) reboot_error: Option<String>,
     pub(crate) log: VecDeque<String>,
     pub(crate) source_mode: SourceMode,
     pub(crate) channel_filter: ChannelFilter,
@@ -206,6 +211,10 @@ impl Flasher {
             error: false,
             active_stage: None,
             stage_completed: false,
+            reboot_available: false,
+            reboot_busy: false,
+            reboot_sent: false,
+            reboot_error: None,
             log: VecDeque::new(),
             source_mode: SourceMode::Catalog,
             channel_filter: ChannelFilter::All,
@@ -355,6 +364,10 @@ impl Flasher {
         self.error = false;
         self.active_stage = None;
         self.stage_completed = false;
+        self.reboot_available = false;
+        self.reboot_busy = false;
+        self.reboot_sent = false;
+        self.reboot_error = None;
         self.copied_error_at = None;
         #[cfg(target_os = "android")]
         if let Err(e) = self.mobile.save(&self.form) {

@@ -649,22 +649,7 @@ impl NativeSsh {
         let (_, stdout) = tokio::try_join!(write, read)?;
         Ok(stdout)
     }
-}
-
-impl Transport for NativeSsh {
-    fn trust(&self) -> &str {
-        &self.trust
-    }
-
-    fn host_key_fingerprint(&self) -> Option<&str> {
-        self.host_key_fingerprint.as_deref()
-    }
-
-    fn is_tofu(&self) -> bool {
-        self.tofu
-    }
-
-    fn run_raw(&mut self, cmd: &str, data: &[u8], limit: Duration) -> Result<Vec<u8>> {
+    fn ensure_session(&mut self) -> Result<()> {
         if self.session.as_ref().is_none_or(|s| s.is_closed()) {
             let handle = self
                 .rt
@@ -696,6 +681,29 @@ impl Transport for NativeSsh {
             }
             self.session = Some(handle);
         }
+        Ok(())
+    }
+}
+
+impl Transport for NativeSsh {
+    fn trust(&self) -> &str {
+        &self.trust
+    }
+
+    fn host_key_fingerprint(&self) -> Option<&str> {
+        self.host_key_fingerprint.as_deref()
+    }
+
+    fn is_tofu(&self) -> bool {
+        self.tofu
+    }
+
+    fn ensure_connected(&mut self) -> Result<()> {
+        self.ensure_session()
+    }
+
+    fn run_raw(&mut self, cmd: &str, data: &[u8], limit: Duration) -> Result<Vec<u8>> {
+        self.ensure_session()?;
         let result = self.rt.block_on(async {
             timeout(
                 limit,

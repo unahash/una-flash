@@ -84,6 +84,7 @@ impl eframe::App for Flasher {
         #[cfg(target_os = "android")]
         let busy_bg = false;
         if self.busy
+            || self.reboot_busy
             || self.axe.busy
             || busy_bg
             || self.active_download.is_some()
@@ -96,7 +97,9 @@ impl eframe::App for Flasher {
         {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
-        if (self.busy || self.axe.busy) && ctx.input(|i| i.viewport().close_requested()) {
+        if (self.busy || self.reboot_busy || self.axe.busy)
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = s.status_wait_close.into();
         }

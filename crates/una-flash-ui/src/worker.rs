@@ -567,6 +567,10 @@ impl Flasher {
         self.error = false;
         self.copied_error_at = None;
         self.stage_completed = false;
+        self.reboot_available = false;
+        self.reboot_busy = false;
+        self.reboot_sent = false;
+        self.reboot_error = None;
         self.active_stage = match op {
             Operation::Check => Some(1),
             Operation::Install | Operation::Status => Some(0),
@@ -601,6 +605,30 @@ impl Flasher {
         });
     }
 
+    pub(crate) fn start_reboot(&mut self, ctx: &egui::Context) {
+        if self.busy || self.reboot_busy || self.reboot_sent || !self.reboot_available {
+            return;
+        }
+        self.reboot_busy = true;
+        self.reboot_error = None;
+        #[cfg(target_os = "android")]
+        let mobile = {
+            let _ = self.mobile.busy(true);
+            self.mobile.clone()
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let form = self.form.clone();
+        std::thread::spawn(move || {
+            #[cfg(not(target_os = "android"))]
+            let result = desktop::reboot(form);
+            #[cfg(target_os = "android")]
+            let result = mobile.reboot(form);
+            let _ = tx.send(Event::RebootDone(result));
+            ctx.request_repaint();
+        });
+    }
+
     fn finished(&mut self, op: Operation, value: Value) -> Result<()> {
         let s = strings(self.lang);
         self.status = match op {
@@ -627,6 +655,9 @@ impl Flasher {
                 }
                 self.active_stage = Some(5);
                 self.stage_completed = true;
+                self.reboot_available = value["mode"] != "recovery";
+                self.reboot_sent = false;
+                self.reboot_error = None;
                 format!("{} {next}", s.status_completed)
             }
             Operation::Status => {
@@ -670,6 +701,28 @@ impl Flasher {
                     }
                     if let Err(err) = result.and_then(|v| self.finished(op, v)) {
                         self.fail(format!("{err:#}"));
+                    }
+                }
+                Event::RebootDone(result) => {
+                    self.reboot_busy = false;
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = self.mobile.busy(false);
+                    }
+                    match result {
+                        Ok(_) => {
+                            self.reboot_sent = true;
+                            self.reboot_error = None;
+                            self.status = s.reboot_sent_status.into();
+                            if self.log.len() >= 120 {
+                                self.log.pop_front();
+                            }
+                            self.log.push_back(s.reboot_sent_status.into());
+                        }
+                        Err(err) => {
+                            self.reboot_sent = false;
+                            self.reboot_error = Some(format!("{err:#}"));
+                        }
                     }
                 }
                 Event::CatalogLoaded(result) => match result {

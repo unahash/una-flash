@@ -342,7 +342,7 @@ pub fn verify_public_release_with_options(
     )
 }
 
-fn verify_public_release_with_hashes_and_key(
+pub(crate) fn verify_public_release_with_hashes_and_key(
     path: &Path,
     expected_sha256: &str,
     model: &str,

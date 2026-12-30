@@ -1012,6 +1012,10 @@ impl Flasher {
                     if slot == FileSlot::Firmware {
                         self.verified_catalog_id = None;
                     }
+                    if slot == FileSlot::Identity {
+                        self.generated_ssh_key = None;
+                        self.copied_pubkey_at = None;
+                    }
                     self.invalidate();
                 }
                 mobile::Event::Status(text) => self.status = text,

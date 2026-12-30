@@ -1,4 +1,4 @@
-//! Live `unahash.com` catalog client and SHA-256-verified artifact downloader.
+//! Live `hub.unahash.com` catalog client and SHA-256-verified artifact downloader.
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +38,8 @@ pub struct ManualNandRelease {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
 }
 
 impl ManualNandRelease {
@@ -188,6 +190,8 @@ pub struct FirmwareRelease {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
 }
 
 impl FirmwareRelease {
@@ -276,6 +280,8 @@ pub struct FlashReleaseEntry {
     pub url: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
 }
 
 pub type FlashReleases = BTreeMap<String, FlashReleaseEntry>;
@@ -610,7 +616,7 @@ fn validate_origin(origin: &str) -> Result<(Url, bool)> {
 
 pub fn validate_download_url(
     raw_url: &str,
-    allow_unahash_root: bool,
+    _allow_unahash_root: bool,
     allow_loopback: bool,
 ) -> Result<Url> {
     let url = Url::parse(raw_url).with_context(|| format!("Invalid download URL: {raw_url}"))?;
@@ -631,11 +637,13 @@ pub fn validate_download_url(
     }
     ensure!(url.scheme() == "https", "Download URL must use HTTPS");
     let host = url.host_str().context("Download URL is missing host")?;
-    let host_allowed = matches!(host, "updates.unahash.com" | "hub.unahash.com")
-        || (allow_unahash_root && host == "unahash.com");
     ensure!(
-        host_allowed,
-        "Untrusted download host '{host}': expected updates.unahash.com or hub.unahash.com"
+        host == "hub.unahash.com",
+        "Untrusted download host '{host}': expected hub.unahash.com"
+    );
+    ensure!(
+        is_valid_oci_blob_path(url.path()),
+        "Download URL path on hub.unahash.com must be a valid OCI blob path"
     );
     ensure!(
         raw_url == format!("https://{host}{}", url.path()),
@@ -1160,7 +1168,7 @@ mod tests {
             "scope": "z15e-una-os-pilot",
             "sha256": "6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407",
             "size": 3399168,
-            "url": "https://updates.unahash.com/v1/artifacts/6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407.tar"
+            "url": "https://hub.unahash.com/v2/una/os/web/blobs/sha256:6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407"
           }
         }
       ],
@@ -1172,7 +1180,8 @@ mod tests {
           "version": "2.0.0",
           "channel": "stable",
           "kind": "manual-nand",
-          "url": "https://updates.unahash.com/firmwares/manual-nand/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.zip",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0",
+          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "size": 12345678
         }
@@ -1191,7 +1200,7 @@ mod tests {
             "scope": "z15e-una-os-pilot",
             "sha256": "e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2",
             "size": 793088,
-            "url": "https://updates.unahash.com/Modules/e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2.tar"
+            "url": "https://hub.unahash.com/v2/una/os/telemetry/blobs/sha256:e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2"
           }
         }
       ]
@@ -1210,9 +1219,10 @@ mod tests {
           "id": "z15-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "kind": "manual-nand",
           "modelId": "z15",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
           "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "size": 24164581,
-          "url": "https://updates.unahash.com/firmwares/manual-nand/d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0.zip",
+          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "version": "2.0.0-rc.1"
         },
         {
@@ -1220,9 +1230,10 @@ mod tests {
           "id": "z15e-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "kind": "manual-nand",
           "modelId": "z15e",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
           "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "size": 24164581,
-          "url": "https://updates.unahash.com/firmwares/manual-nand/d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0.zip",
+          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "version": "2.0.0-rc.1"
         },
         {
@@ -1230,9 +1241,10 @@ mod tests {
           "id": "z15j-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "kind": "manual-nand",
           "modelId": "z15j",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
           "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "size": 24164581,
-          "url": "https://updates.unahash.com/firmwares/manual-nand/d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0.zip",
+          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
           "version": "2.0.0-rc.1"
         }
       ]
@@ -1240,16 +1252,18 @@ mod tests {
 
     const LIVE_UNAFLASH_SAMPLE: &str = r#"{
       "android": {
+        "ociRef": "hub.unahash.com/una/tools/una-flash:0.7.2",
         "sha256": "17e334fb58b7fc2e1aacc1352d53cb7d95f615920d0d6345e521568aef215304",
         "size": 23483188,
-        "url": "https://updates.unahash.com/unaflash/UNA-Flash-0.2.5-Android.apk",
-        "version": "0.2.5"
+        "url": "https://hub.unahash.com/v2/una/tools/una-flash/blobs/sha256:17e334fb58b7fc2e1aacc1352d53cb7d95f615920d0d6345e521568aef215304",
+        "version": "0.7.2"
       },
       "windows-x64": {
+        "ociRef": "hub.unahash.com/una/tools/una-flash:0.7.1",
         "sha256": "0b7d38c14526b5b61da67a1025c7abb66cc0f54e258aa217b071d942fb8a74fc",
         "size": 6150633,
-        "url": "https://updates.unahash.com/unaflash/UNA-Flash-0.2.2-windows-x64.zip",
-        "version": "0.2.2"
+        "url": "https://hub.unahash.com/v2/una/tools/una-flash/blobs/sha256:0b7d38c14526b5b61da67a1025c7abb66cc0f54e258aa217b071d942fb8a74fc",
+        "version": "0.7.1"
       }
     }"#;
 
@@ -1264,6 +1278,10 @@ mod tests {
         assert_eq!(catalog.modules.len(), 1);
         assert!(catalog.firmwares[0].matches_model("z15e", &catalog.models));
         assert!(!catalog.firmwares[0].matches_model("z15", &catalog.models));
+        assert_eq!(
+            catalog.firmwares[0].oci_ref.as_deref(),
+            Some("hub.unahash.com/una/firmwares/z15:2.0.0")
+        );
 
         let filtered = catalog.filter_by_model("z15");
         assert!(filtered.firmwares.is_empty());
@@ -1271,42 +1289,52 @@ mod tests {
 
         let releases: FlashReleases = serde_json::from_str(LIVE_UNAFLASH_SAMPLE).unwrap();
         assert_eq!(releases.len(), 2);
-        assert_eq!(releases["android"].version, "0.2.5");
-        assert_eq!(releases["windows-x64"].version, "0.2.2");
+        assert_eq!(releases["android"].version, "0.7.2");
+        assert_eq!(
+            releases["android"].oci_ref.as_deref(),
+            Some("hub.unahash.com/una/tools/una-flash:0.7.2")
+        );
+        assert_eq!(releases["windows-x64"].version, "0.7.1");
 
-        let info = check_self_update("0.2.0", "windows-x64", &releases);
+        let info = check_self_update("0.7.0", "windows-x64", &releases);
         assert!(info.update_available);
-        let info_cur = check_self_update("0.3.0", "windows-x64", &releases);
+        let info_cur = check_self_update("0.7.2", "windows-x64", &releases);
         assert!(!info_cur.update_available);
     }
 
     #[test]
     fn url_validation_enforces_strict_hosts_and_paths() {
-        assert!(validate_download_url(
+        let valid_sha = "a".repeat(64);
+        let http_hub_url =
+            format!("http://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{valid_sha}");
+        // Legacy hosts and plaintext HTTP must be rejected unconditionally.
+        for legacy in [
             "https://updates.unahash.com/firmwares/manual-nand/abc.zip",
-            false,
-            false
-        )
-        .is_ok());
-        assert!(validate_download_url(
             "https://unahash.com/unaflash/UNA-Flash-0.3.0.zip",
-            true,
-            false
-        )
-        .is_ok());
-        assert!(
-            validate_download_url("https://unahash.com/firmwares/abc.zip", false, false).is_err()
-        );
+            "https://unahash.com/firmwares/abc.zip",
+            http_hub_url.as_str(),
+        ] {
+            let err = validate_download_url(legacy, true, false).unwrap_err();
+            assert!(
+                err.to_string().contains("hub.unahash.com") || err.to_string().contains("HTTPS"),
+                "unexpected error for {legacy}: {err}"
+            );
+        }
 
         for bad in [
             "http://updates.unahash.com/firmwares/abc.zip",
             "https://evil.example/firmwares/abc.zip",
-            "https://updates.unahash.com.evil.example/firmwares/abc.zip",
-            "https://updates.unahash.com/firmwares/abc.zip?token=1",
-            "https://updates.unahash.com/firmwares/abc.zip#frag",
-            "https://user:pass@updates.unahash.com/firmwares/abc.zip",
-            "https://updates.unahash.com/../secret.zip",
+            "https://hub.unahash.com.evil.example/firmwares/abc.zip",
+            &format!(
+                "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{valid_sha}?token=1"
+            ),
+            &format!("https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{valid_sha}#frag"),
+            &format!(
+                "https://user:pass@hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{valid_sha}"
+            ),
+            "https://hub.unahash.com/../secret.zip",
             "http://127.0.0.1:8080/test.zip",
+            "https://hub.unahash.com/v2/una/z15/blobs/sha256-abc.zip",
         ] {
             assert!(
                 validate_download_url(bad, true, false).is_err(),
@@ -1315,14 +1343,7 @@ mod tests {
         }
 
         assert!(validate_download_url("http://127.0.0.1:8080/test.zip", false, true).is_ok());
-        assert!(validate_download_url(
-            "https://hub.unahash.com/v2/una/z15/blobs/sha256-abc.zip",
-            false,
-            false
-        )
-        .is_ok());
 
-        let valid_sha = "a".repeat(64);
         assert!(validate_download_url(
             &format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{valid_sha}"),
             false,
@@ -1462,7 +1483,10 @@ mod tests {
                 "/redir.zip".into(),
                 302,
                 Vec::new(),
-                Some("https://updates.unahash.com/other.zip".into()),
+                Some(format!(
+                    "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{}",
+                    "d".repeat(64)
+                )),
             ),
         ]);
 
@@ -1584,6 +1608,10 @@ mod tests {
             assert_eq!(filtered.releases.len(), 1);
             assert_eq!(filtered.releases[0].model_id, model);
             assert_eq!(filtered.releases[0].kind, "manual-nand");
+            assert_eq!(
+                filtered.releases[0].oci_ref.as_deref(),
+                Some("hub.unahash.com/una/firmwares/z15:2.0.0-rc.1")
+            );
         }
         assert!(catalog.filter_by_model("s19").releases.is_empty());
 
@@ -1595,19 +1623,81 @@ mod tests {
         bad_sha.releases[0].sha256 = "DEAD".into();
         assert!(validate_catalog_v1(&bad_sha, false).is_err());
 
-        let mut bad_url = catalog;
+        let mut bad_url = catalog.clone();
         bad_url.releases[0].url = "https://unahash.com/firmwares/manual-nand/a.zip".into();
         assert!(validate_catalog_v1(&bad_url, false).is_err());
+
+        let mut legacy_url = catalog;
+        legacy_url.releases[0].url =
+            "https://updates.unahash.com/firmwares/manual-nand/a.zip".into();
+        assert!(validate_catalog_v1(&legacy_url, false).is_err());
     }
 
     #[test]
     fn mock_http_fetch_manual_nand_catalog_and_download() {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
         let verifying_key = signing_key.verifying_key();
-        let payload = b"clean manual-nand zip fixture".to_vec();
+        // Build a valid signed manual-nand ZIP fixture and serve it as an OCI blob without .zip extension.
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        let (kernel_sha, dtb_sha) = {
+            use ed25519_dalek::Signer;
+            use zip::write::SimpleFileOptions;
+            let mk_image = |name: &[u8], body: &[u8]| {
+                let mut img = vec![0u8; 64];
+                img[0..4].copy_from_slice(&0x27051956u32.to_be_bytes());
+                let size = body.len() as u32;
+                img[12..16].copy_from_slice(&size.to_be_bytes());
+                img[32..32 + name.len()].copy_from_slice(name);
+                let dcrc = crc32fast::hash(body);
+                img[24..28].copy_from_slice(&dcrc.to_be_bytes());
+                img[29] = 2;
+                img[30] = 3;
+                img.extend_from_slice(body);
+                let hcrc = crc32fast::hash(&img[..64]);
+                img[4..8].copy_from_slice(&hcrc.to_be_bytes());
+                img
+            };
+            let runtime = mk_image(b"UNA OS Z15 runtime", b"runtime");
+            let recovery = mk_image(b"UNA OS Z15 recovery", b"recovery");
+            let kernel = b"fixture-kernel";
+            let dtb = b"fixture-dtb";
+            let uenv = b"bootargs=console=ttyPS0 una_clean_installer=1\n";
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let opts = SimpleFileOptions::default();
+            let mut files = BTreeMap::new();
+            for (name, content) in [
+                ("bin/uramdisk.image.gz", runtime.as_slice()),
+                ("bin/uImage", kernel.as_slice()),
+                ("devicetree.dtb", dtb.as_slice()),
+                ("uEnv.txt", uenv.as_slice()),
+                ("uramdisk.image.gz", recovery.as_slice()),
+            ] {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(content).unwrap();
+                files.insert(name.to_owned(), hex::encode(Sha256::digest(content)));
+            }
+            let manifest = serde_json::json!({
+                "schemaVersion": 1,
+                "version": "2.0.0-rc.1",
+                "model": "z15-family",
+                "files": files,
+            });
+            let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            let sig = signing_key.sign(&manifest_bytes).to_bytes();
+            writer.start_file("manifest.json", opts).unwrap();
+            writer.write_all(&manifest_bytes).unwrap();
+            writer.start_file("manifest.sig", opts).unwrap();
+            writer.write_all(&sig).unwrap();
+            writer.finish().unwrap();
+            (
+                hex::encode(Sha256::digest(kernel)),
+                hex::encode(Sha256::digest(dtb)),
+            )
+        };
+        let payload = zip_buf.into_inner();
         let sha = hex::encode(Sha256::digest(&payload));
         let size = payload.len() as u64;
-        let zip_path = format!("/firmwares/manual-nand/{sha}.zip");
+        let oci_blob_path = format!("/v2/una/firmwares/z15/blobs/sha256:{sha}");
 
         let (origin, _, handle) = spawn_mock_server(vec![
             (
@@ -1616,7 +1706,7 @@ mod tests {
                 sign_test_envelope(LIVE_CATALOG_V1_SAMPLE, &signing_key),
                 None,
             ),
-            (zip_path.clone(), 200, payload.clone(), None),
+            (oci_blob_path.clone(), 200, payload.clone(), None),
         ]);
 
         let catalog = fetch_manual_nand_catalog_with_key(&origin, &verifying_key).unwrap();
@@ -1629,15 +1719,32 @@ mod tests {
             version: "2.0.0-rc.1".into(),
             channel: "rc".into(),
             kind: "manual-nand".into(),
-            url: format!("{origin}{zip_path}"),
+            url: format!("{origin}{oci_blob_path}"),
             sha256: sha.clone(),
             size,
+            oci_ref: Some("hub.unahash.com/una/firmwares/z15:2.0.0-rc.1".into()),
         };
         let cache = tempfile::tempdir().unwrap();
         let outcome = download_manual_nand_release(&release, cache.path(), |_, _| {}).unwrap();
         assert!(!outcome.cached);
         assert_eq!(outcome.sha256, sha);
+        assert_eq!(
+            outcome.path.extension().and_then(|e| e.to_str()),
+            Some("bin")
+        );
         assert_eq!(fs::read(&outcome.path).unwrap(), payload);
+
+        // End-to-end: downloaded extensionless OCI blob saved as <sha>.bin verifies cleanly as a manual-NAND ZIP.
+        crate::release::verify_public_release_with_hashes_and_key(
+            &outcome.path,
+            &sha,
+            "z15e",
+            &kernel_sha,
+            &dtb_sha,
+            &verifying_key,
+            crate::release::ReleaseVerifyOptions::default(),
+        )
+        .unwrap();
 
         handle.join().unwrap();
     }
@@ -1667,22 +1774,22 @@ mod tests {
                     "chip": "esp32s3",
                     "boards": ["nerdqaxe-pp", "bitaxe-gamma", "nerdoctaxe-gamma", "nerdaxe-gaia"],
                     "app": {
-                        "url": "https://updates.unahash.com/una-axe/una-axe-esp32s3.bin",
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{app_sha}"),
                         "sha256": app_sha,
                         "size": app_payload.len() as u64
                     },
                     "merged": {
-                        "url": "https://updates.unahash.com/una-axe/una-axe-esp32s3-merged.bin",
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{merged_sha}"),
                         "sha256": merged_sha,
                         "size": 1024 * 1024
                     },
                     "bootloader": {
-                        "url": "https://updates.unahash.com/una-axe/bootloader.bin",
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{bl_sha}"),
                         "sha256": bl_sha,
                         "size": 24 * 1024
                     },
                     "partitionTable": {
-                        "url": "https://updates.unahash.com/una-axe/partition-table.bin",
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{pt_sha}"),
                         "sha256": pt_sha,
                         "size": 4096
                     }

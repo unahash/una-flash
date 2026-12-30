@@ -150,6 +150,10 @@ impl Mobile {
         self.cache.join("catalog-cache")
     }
 
+    pub fn ssh_key_dir(&self) -> PathBuf {
+        self.directory.join("ssh")
+    }
+
     fn call<T>(&self, f: impl FnOnce(&mut JNIEnv, &JObject) -> Result<T>) -> Result<T> {
         let mut env = self.bridge.vm.attach_current_thread()?;
         // Limit JNI locals also when called from the long-lived render thread.
@@ -335,9 +339,25 @@ impl Mobile {
             .tempdir_in(&imports)?;
         let path = |name| tmp.path().join(name);
         let identity_file = if !form.identity.location.trim().is_empty() {
-            let dst = path("key");
-            self.copy(&form.identity.location, &dst, 1024 * 1024)?;
-            Some(dst)
+            if form.identity.location.starts_with("content://") {
+                let dst = path("key");
+                self.copy(&form.identity.location, &dst, 1024 * 1024)?;
+                Some(dst)
+            } else {
+                let local = PathBuf::from(form.identity.location.trim());
+                let key_dir = self.ssh_key_dir();
+                ensure!(
+                    local.is_file() && key_dir.is_dir(),
+                    "Select an SSH key in the system picker or generate one in UNA Flash."
+                );
+                let canon_local = fs::canonicalize(&local)?;
+                let canon_dir = fs::canonicalize(&key_dir)?;
+                ensure!(
+                    canon_local.starts_with(&canon_dir),
+                    "Select an SSH key in the system picker or generate one in UNA Flash."
+                );
+                Some(canon_local)
+            }
         } else {
             None
         };

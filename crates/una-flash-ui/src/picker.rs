@@ -317,6 +317,26 @@ impl Flasher {
             if selected_slot == FileSlot::Firmware {
                 self.verified_catalog_id = None;
             }
+            if selected_slot == FileSlot::Identity {
+                let pass =
+                    (!self.form.passphrase.is_empty()).then_some(self.form.passphrase.as_str());
+                self.generated_ssh_key = una_flash_core::ssh::inspect_ssh_public_key(&path, pass)
+                    .ok()
+                    .map(|(public_key_openssh, fingerprint_sha256)| {
+                        let mut pub_name = path
+                            .file_name()
+                            .map(|n| n.to_os_string())
+                            .unwrap_or_default();
+                        pub_name.push(".pub");
+                        una_flash_core::ssh::GeneratedSshKey {
+                            public_key_path: path.with_file_name(pub_name),
+                            private_key_path: path.clone(),
+                            public_key_openssh,
+                            fingerprint_sha256,
+                        }
+                    });
+                self.copied_pubkey_at = None;
+            }
             self.invalidate();
             open = false;
         }

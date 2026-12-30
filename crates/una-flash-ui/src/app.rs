@@ -8,7 +8,8 @@ use crate::model::AxeFileSlot;
 #[cfg(not(target_os = "android"))]
 use crate::model::FileSlot;
 use crate::model::{
-    is_valid_sha256, AxeState, ChannelFilter, Checked, Form, Operation, SourceMode, TargetFamily,
+    is_valid_sha256, AxeState, ChannelFilter, Checked, Document, Form, Operation, SourceMode,
+    TargetFamily,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -22,6 +23,9 @@ use una_flash_core::catalog::{
     SelfUpdateInfo,
 };
 use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport, AxeUsbReport, SerialPortInfo};
+use una_flash_core::ssh::{
+    self, GeneratedSshKey, DEFAULT_GENERATED_KEY_COMMENT, DEFAULT_GENERATED_KEY_NAME,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AxeDownloadTarget {
@@ -155,6 +159,8 @@ pub(crate) struct Flasher {
     pub(crate) show_older_versions: bool,
     pub(crate) show_v2_components: bool,
     pub(crate) show_ssh_advanced: bool,
+    pub(crate) generated_ssh_key: Option<GeneratedSshKey>,
+    pub(crate) copied_pubkey_at: Option<f64>,
     pub(crate) copied_error_at: Option<f64>,
     #[cfg(not(target_os = "android"))]
     pub(crate) picker: Option<(FileSlot, desktop::Picker)>,
@@ -224,6 +230,8 @@ impl Flasher {
             show_older_versions: false,
             show_v2_components: false,
             show_ssh_advanced: false,
+            generated_ssh_key: None,
+            copied_pubkey_at: None,
             copied_error_at: None,
             #[cfg(not(target_os = "android"))]
             picker: None,
@@ -234,6 +242,13 @@ impl Flasher {
             #[cfg(target_os = "android")]
             show_backups: false,
         };
+        let existing_identity = app.form.identity.location.trim().to_owned();
+        if !existing_identity.is_empty() && !existing_identity.starts_with("content://") {
+            let candidate = PathBuf::from(&existing_identity);
+            if candidate.is_file() && candidate.starts_with(app.ssh_key_dir()) {
+                app.generated_ssh_key = ssh::load_existing_ed25519_keypair(&candidate).ok();
+            }
+        }
         app.refresh_catalog(&cc.egui_ctx);
         #[cfg(not(target_os = "android"))]
         app.refresh_axe_ports(&cc.egui_ctx);
@@ -248,6 +263,58 @@ impl Flasher {
         #[cfg(not(target_os = "android"))]
         {
             catalog::default_cache_dir()
+        }
+    }
+
+    pub(crate) fn ssh_key_dir(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        {
+            self.mobile.ssh_key_dir()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ssh::default_generated_key_dir()
+        }
+    }
+
+    pub(crate) fn generate_or_load_ssh_key(&mut self, force_regenerate: bool) {
+        let dir = self.ssh_key_dir();
+        let target = dir.join(DEFAULT_GENERATED_KEY_NAME);
+        let result = if !force_regenerate && target.is_file() {
+            ssh::load_existing_ed25519_keypair(&target).or_else(|_| {
+                ssh::generate_ed25519_keypair(
+                    &dir,
+                    DEFAULT_GENERATED_KEY_NAME,
+                    DEFAULT_GENERATED_KEY_COMMENT,
+                    true,
+                )
+            })
+        } else {
+            ssh::generate_ed25519_keypair(
+                &dir,
+                DEFAULT_GENERATED_KEY_NAME,
+                DEFAULT_GENERATED_KEY_COMMENT,
+                force_regenerate,
+            )
+        };
+        match result {
+            Ok(key) => {
+                let label = key
+                    .private_key_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                self.form.identity = Document {
+                    location: key.private_key_path.to_string_lossy().into_owned(),
+                    label,
+                };
+                self.form.passphrase = zeroize::Zeroizing::new(String::new());
+                self.generated_ssh_key = Some(key);
+                self.copied_pubkey_at = None;
+                self.invalidate();
+            }
+            Err(err) => self.fail(err),
         }
     }
 

@@ -194,6 +194,79 @@ impl Flasher {
                 });
             });
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let has_key = self.generated_ssh_key.is_some();
+                let btn_label = if has_key {
+                    s.regenerate_ssh_key
+                } else {
+                    s.generate_ssh_key
+                };
+                if ui.add(theme::compact_button(btn_label)).clicked() {
+                    self.generate_or_load_ssh_key(has_key);
+                }
+            });
+            if let Some(key) = self.generated_ssh_key.clone() {
+                ui.add_space(6.0);
+                let now = ctx.input(|i| i.time);
+                let just_copied = if let Some(t) = self.copied_pubkey_at {
+                    if now - t < 2.0 {
+                        true
+                    } else {
+                        self.copied_pubkey_at = None;
+                        false
+                    }
+                } else {
+                    false
+                };
+                theme::surface_frame().show(ui, |ui| {
+                    ui.set_width((inner_w - 26.0).max(100.0));
+                    ui.horizontal(|ui| {
+                        theme::paint_dot(ui, theme::SUCCESS, 7.0);
+                        ui.label(
+                            RichText::new(s.ssh_key_ready)
+                                .color(theme::SUCCESS)
+                                .size(12.0)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let copy_label = if just_copied {
+                                s.public_key_copied
+                            } else {
+                                s.copy_public_key
+                            };
+                            if ui.add(theme::compact_button(copy_label)).clicked() {
+                                ctx.copy_text(key.public_key_openssh.clone());
+                                self.copied_pubkey_at = Some(now);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&key.fingerprint_sha256)
+                            .color(theme::TEXT_SECONDARY)
+                            .monospace()
+                            .size(11.0),
+                    );
+                    ui.add_space(4.0);
+                    let mut pub_preview = key.public_key_openssh.as_str();
+                    ui.add_sized(
+                        [ui.available_width().max(80.0), 28.0],
+                        egui::TextEdit::singleline(&mut pub_preview)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(s.ssh_key_hint_install)
+                                .color(theme::TEXT_MUTED)
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(s.key_passphrase_label)
                     .color(theme::TEXT_SECONDARY)

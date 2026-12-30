@@ -691,9 +691,13 @@ mod tests {
             version: version.into(),
             channel: channel.into(),
             kind: "manual-nand".into(),
-            url: format!("https://releases.unahash.com/{id}.zip"),
+            url: format!(
+                "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{}",
+                "a".repeat(64)
+            ),
             sha256: "a".repeat(64),
             size: 100,
+            oci_ref: None,
         };
         let mut list = [
             mk("old", "2.0.0-rc.1", "rc"),
@@ -930,12 +934,18 @@ mod tests {
             chip: "esp32s3".into(),
             boards: vec!["nerdqaxe-pp".into()],
             app: Esp32Artifact {
-                url: "https://updates.unahash.com/una-axe/a.bin".into(),
+                url: format!(
+                    "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                    "a".repeat(64)
+                ),
                 sha256: "a".repeat(64),
                 size: 1024,
             },
             merged: Esp32Artifact {
-                url: "https://updates.unahash.com/una-axe/m.bin".into(),
+                url: format!(
+                    "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                    "b".repeat(64)
+                ),
                 sha256: "b".repeat(64),
                 size: 2048,
             },

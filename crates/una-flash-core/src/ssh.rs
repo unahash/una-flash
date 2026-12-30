@@ -3,17 +3,236 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ring::hmac;
 use russh::client::{self, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::known_hosts::{HostPatterns, KnownHosts, Marker};
-use russh::keys::ssh_key::HashAlg;
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::ssh_key::{HashAlg, LineEnding};
 use russh::keys::PublicKeyOrCertificate;
 use russh::keys::{decode_secret_key, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, MethodKind};
-use std::io::Read;
-use std::path::Path;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, DirBuilder};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tempfile::NamedTempFile;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
+
+pub const DEFAULT_GENERATED_KEY_NAME: &str = "una-flash-ed25519";
+pub const DEFAULT_GENERATED_KEY_COMMENT: &str = "una-flash";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedSshKey {
+    pub private_key_path: PathBuf,
+    pub public_key_path: PathBuf,
+    pub public_key_openssh: String,
+    pub fingerprint_sha256: String,
+}
+
+pub fn default_generated_key_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            return PathBuf::from(profile).join(".ssh");
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            return PathBuf::from(local).join("una-flash").join("ssh");
+        }
+        crate::catalog::default_cache_dir().join("ssh")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(home).join(".ssh");
+        }
+        crate::catalog::default_cache_dir().join("ssh")
+    }
+}
+
+fn validate_key_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= 64,
+        "SSH key name must be 1-64 characters"
+    );
+    ensure!(
+        name != "." && name != ".." && !name.contains(".."),
+        "Invalid SSH key name: {name}"
+    );
+    ensure!(
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "SSH key name may only contain letters, digits, '.', '_', or '-'"
+    );
+    Ok(())
+}
+
+fn ensure_key_dir(dir: &Path) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let existed = dir.exists();
+    if !existed {
+        builder
+            .create(dir)
+            .with_context(|| format!("Cannot create SSH key directory {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn public_key_path_for(private_key_path: &Path) -> PathBuf {
+    let mut name = private_key_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".pub");
+    private_key_path.with_file_name(name)
+}
+
+fn write_atomic_with_mode(
+    dir: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    mode: u32,
+    overwrite: bool,
+) -> Result<()> {
+    let mut temp = NamedTempFile::new_in(dir)
+        .with_context(|| format!("Cannot create temp file in {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    temp.as_file_mut().write_all(bytes)?;
+    temp.as_file_mut().flush()?;
+    temp.as_file_mut().sync_all()?;
+    if overwrite {
+        temp.persist(dest)
+            .map_err(|e| e.error)
+            .with_context(|| format!("Cannot write {}", dest.display()))?;
+    } else {
+        temp.persist_noclobber(dest).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "KeyAlreadyExists: SSH key already exists at {}",
+                    dest.display()
+                )
+            } else {
+                anyhow!("Cannot write {}: {}", dest.display(), e.error)
+            }
+        })?;
+    }
+    Ok(())
+}
+
+pub fn inspect_ssh_public_key(
+    private_key_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<(String, String)> {
+    let bytes = Zeroizing::new(read_small(private_key_path, MIB)?);
+    let pem = std::str::from_utf8(&bytes).context("Expected an OpenSSH or PEM private key")?;
+    let pass = passphrase.filter(|s| !s.is_empty());
+    let public_key = if let Ok(key) = decode_secret_key(pem, pass) {
+        key.public_key().clone()
+    } else if pass.is_none() {
+        let key = PrivateKey::from_openssh(pem)
+            .context("Cannot read public key from the selected SSH identity")?;
+        key.public_key().clone()
+    } else {
+        bail!("Cannot unlock the selected SSH identity");
+    };
+    let public_key_openssh = public_key
+        .to_openssh()
+        .context("Cannot encode SSH public key in OpenSSH format")?;
+    let fingerprint_sha256 = public_key.fingerprint(HashAlg::Sha256).to_string();
+    Ok((public_key_openssh, fingerprint_sha256))
+}
+
+pub fn load_existing_ed25519_keypair(private_key_path: &Path) -> Result<GeneratedSshKey> {
+    let (public_key_openssh, fingerprint_sha256) = inspect_ssh_public_key(private_key_path, None)?;
+    Ok(GeneratedSshKey {
+        private_key_path: private_key_path.to_path_buf(),
+        public_key_path: public_key_path_for(private_key_path),
+        public_key_openssh,
+        fingerprint_sha256,
+    })
+}
+
+pub fn generate_ed25519_keypair(
+    dir: &Path,
+    name: &str,
+    comment: &str,
+    overwrite: bool,
+) -> Result<GeneratedSshKey> {
+    validate_key_name(name)?;
+    ensure!(
+        !comment.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "SSH key comment contains invalid control characters"
+    );
+    ensure_key_dir(dir)?;
+    let private_key_path = dir.join(name);
+    let public_key_path = dir.join(format!("{name}.pub"));
+    if !overwrite && fs::symlink_metadata(&private_key_path).is_ok() {
+        bail!(
+            "KeyAlreadyExists: SSH key already exists at {}",
+            private_key_path.display()
+        );
+    }
+
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed)
+        .map_err(|e| anyhow!("OS CSPRNG failed while generating Ed25519 SSH key: {e}"))?;
+    let keypair = Ed25519Keypair::from_seed(&seed);
+    let private_key = PrivateKey::new(KeypairData::Ed25519(keypair), comment.trim())
+        .context("Failed constructing OpenSSH Ed25519 private key")?;
+    let private_openssh = private_key
+        .to_openssh(LineEnding::LF)
+        .context("Failed encoding OpenSSH private key")?;
+    let public_key = private_key.public_key();
+    let public_key_openssh = public_key
+        .to_openssh()
+        .context("Failed encoding OpenSSH public key")?;
+    let fingerprint_sha256 = public_key.fingerprint(HashAlg::Sha256).to_string();
+
+    write_atomic_with_mode(
+        dir,
+        &private_key_path,
+        private_openssh.as_bytes(),
+        0o600,
+        overwrite,
+    )?;
+    let pub_file_bytes = format!("{public_key_openssh}\n");
+    if let Err(err) = write_atomic_with_mode(
+        dir,
+        &public_key_path,
+        pub_file_bytes.as_bytes(),
+        0o644,
+        true,
+    ) {
+        if !overwrite {
+            let _ = fs::remove_file(&private_key_path);
+        }
+        return Err(err);
+    }
+
+    Ok(GeneratedSshKey {
+        private_key_path,
+        public_key_path,
+        public_key_openssh,
+        fingerprint_sha256,
+    })
+}
 
 const MIB: usize = 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(15);
@@ -596,6 +815,125 @@ mod tests {
             .block_on(verifier.check_server_key(&key2.into()))
             .unwrap();
         assert!(!changed);
+    }
+
+    #[test]
+    fn generate_ed25519_keypair_creates_valid_openssh_keys_and_enforces_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_dir = tmp.path().join("ssh");
+        let generated = generate_ed25519_keypair(
+            &key_dir,
+            DEFAULT_GENERATED_KEY_NAME,
+            DEFAULT_GENERATED_KEY_COMMENT,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            generated.private_key_path,
+            key_dir.join(DEFAULT_GENERATED_KEY_NAME)
+        );
+        assert_eq!(
+            generated.public_key_path,
+            key_dir.join(format!("{DEFAULT_GENERATED_KEY_NAME}.pub"))
+        );
+        assert!(generated.fingerprint_sha256.starts_with("SHA256:"));
+        assert!(generated.public_key_openssh.starts_with("ssh-ed25519 "));
+        assert!(generated.public_key_openssh.ends_with(" una-flash"));
+
+        let priv_text = fs::read_to_string(&generated.private_key_path).unwrap();
+        assert!(priv_text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+        assert!(!priv_text.contains("\r\n"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&key_dir).unwrap().permissions().mode() & 0o777;
+            let priv_mode = fs::metadata(&generated.private_key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let pub_mode = fs::metadata(&generated.public_key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(priv_mode, 0o600);
+            assert_eq!(pub_mode, 0o644);
+        }
+
+        let decoded = decode_secret_key(&priv_text, None).unwrap();
+        let pub_file = fs::read_to_string(&generated.public_key_path).unwrap();
+        assert_eq!(pub_file, format!("{}\n", generated.public_key_openssh));
+        let parsed_pub = PublicKey::from_openssh(pub_file.trim()).unwrap();
+        assert_eq!(parsed_pub.key_data(), decoded.public_key().key_data());
+        assert_eq!(
+            parsed_pub.comment().as_str().unwrap(),
+            DEFAULT_GENERATED_KEY_COMMENT
+        );
+        assert_eq!(
+            parsed_pub.fingerprint(HashAlg::Sha256).to_string(),
+            generated.fingerprint_sha256
+        );
+
+        let (inspected_pub, inspected_fp) =
+            inspect_ssh_public_key(&generated.private_key_path, None).unwrap();
+        assert_eq!(inspected_pub, generated.public_key_openssh);
+        assert_eq!(inspected_fp, generated.fingerprint_sha256);
+
+        let loaded = load_existing_ed25519_keypair(&generated.private_key_path).unwrap();
+        assert_eq!(loaded, generated);
+
+        // Overwrite=false must refuse and leave original key bytes untouched.
+        let err = generate_ed25519_keypair(
+            &key_dir,
+            DEFAULT_GENERATED_KEY_NAME,
+            DEFAULT_GENERATED_KEY_COMMENT,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("KeyAlreadyExists"));
+        assert_eq!(
+            fs::read_to_string(&generated.private_key_path).unwrap(),
+            priv_text
+        );
+
+        // Overwrite=true must succeed and produce a distinct key.
+        let regenerated = generate_ed25519_keypair(
+            &key_dir,
+            DEFAULT_GENERATED_KEY_NAME,
+            "una-flash-rotated",
+            true,
+        )
+        .unwrap();
+        assert_ne!(regenerated.fingerprint_sha256, generated.fingerprint_sha256);
+        assert_ne!(regenerated.public_key_openssh, generated.public_key_openssh);
+        assert!(regenerated
+            .public_key_openssh
+            .ends_with(" una-flash-rotated"));
+    }
+
+    #[test]
+    fn generate_ed25519_keypair_rejects_unsafe_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/../b",
+            "dir/key",
+            "dir\\key",
+            "bad name",
+            "key\nname",
+        ] {
+            assert!(
+                generate_ed25519_keypair(tmp.path(), bad, "una-flash", false).is_err(),
+                "expected error for key name {bad:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

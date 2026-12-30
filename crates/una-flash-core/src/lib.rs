@@ -4,7 +4,7 @@ pub mod catalog;
 pub mod esp32;
 pub mod release;
 pub mod signing;
-mod ssh;
+pub mod ssh;
 mod transaction;
 
 use anyhow::{bail, ensure, Result};

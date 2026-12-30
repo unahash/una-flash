@@ -92,6 +92,7 @@ impl eframe::App for Flasher {
             || matches!(self.catalog_state, CatalogState::Loading)
             || matches!(self.axe_catalog_state, AxeCatalogState::Loading)
             || self.copied_error_at.is_some()
+            || self.copied_pubkey_at.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(160));
         }

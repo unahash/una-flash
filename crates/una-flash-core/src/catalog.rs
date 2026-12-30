@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -26,6 +26,14 @@ const UNAFLASH_PATH: &str = "/unaflash.json";
 const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
 const OCI_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(10);
+
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 8;
+const MAX_DOWNLOAD_TOTAL_REQUESTS: u32 = 24;
+const DOWNLOAD_PROGRESS_RESET_BYTES: u64 = 64 * 1024;
+const DOWNLOAD_RETRY_BASE_MS: u64 = 300;
+const DOWNLOAD_RETRY_MAX_MS: u64 = 2_000;
+const MAX_FETCH_ATTEMPTS: u32 = 3;
+const FETCH_RETRY_BASE_MS: u64 = 300;
 
 #[derive(Debug, Clone, Deserialize)]
 struct OciIndexManifest {
@@ -696,6 +704,94 @@ pub fn validate_download_url(
     Ok(url)
 }
 
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+fn is_retryable_ureq_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::StatusCode(code) => is_retryable_status(*code),
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Protocol(_) => true,
+        ureq::Error::Rustls(rustls_err) => !matches!(
+            rustls_err,
+            rustls::Error::InvalidCertificate(_)
+                | rustls::Error::InvalidCertRevocationList(_)
+                | rustls::Error::NoCertificatesPresented
+                | rustls::Error::UnsupportedNameType
+        ),
+        _ => false,
+    }
+}
+
+fn download_retry_delay(consecutive_failures: u32) -> Duration {
+    let millis = DOWNLOAD_RETRY_BASE_MS
+        .saturating_mul(u64::from(consecutive_failures.max(1)))
+        .min(DOWNLOAD_RETRY_MAX_MS);
+    Duration::from_millis(millis)
+}
+
+fn parse_strict_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn validate_content_length(headers: &ureq::http::HeaderMap, expected: u64) -> Result<()> {
+    if let Some(len_header) = headers.get("content-length") {
+        if let Ok(len_str) = len_header.to_str() {
+            if let Ok(len) = len_str.trim().parse::<u64>() {
+                ensure!(
+                    len == expected,
+                    "Content-Length mismatch: expected {expected} bytes, server reported {len}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_content_range(
+    headers: &ureq::http::HeaderMap,
+    expected_start: u64,
+    expected_total: u64,
+) -> Result<()> {
+    let header = headers
+        .get("content-range")
+        .context("Missing Content-Range header on HTTP 206 Partial Content response")?;
+    let raw = header
+        .to_str()
+        .context("Invalid non-ASCII Content-Range header")?
+        .trim();
+    let range_spec = raw
+        .strip_prefix("bytes ")
+        .ok_or_else(|| anyhow!("Invalid Content-Range header '{raw}': expected 'bytes ' prefix"))?;
+    let (bounds, total_str) = range_spec
+        .split_once('/')
+        .ok_or_else(|| anyhow!("Invalid Content-Range header '{raw}': missing '/'"))?;
+    let (start_str, end_str) = bounds
+        .split_once('-')
+        .ok_or_else(|| anyhow!("Invalid Content-Range header '{raw}': missing '-'"))?;
+    let (Some(start), Some(end), Some(total)) = (
+        parse_strict_u64(start_str),
+        parse_strict_u64(end_str),
+        parse_strict_u64(total_str),
+    ) else {
+        anyhow::bail!("Invalid numeric values in Content-Range header '{raw}'");
+    };
+    let expected_end = expected_total
+        .checked_sub(1)
+        .context("Expected artifact size must be > 0 for Content-Range validation")?;
+    ensure!(
+        start == expected_start && end == expected_end && total == expected_total,
+        "Content-Range mismatch: expected 'bytes {expected_start}-{expected_end}/{expected_total}', got '{raw}'"
+    );
+    Ok(())
+}
+
 fn fetch_bounded(url: &Url, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
     fetch_bounded_with_accept(url, limit, timeout, None)
 }
@@ -707,40 +803,77 @@ fn fetch_bounded_with_accept(
     accept: Option<&str>,
 ) -> Result<Vec<u8>> {
     let agent = http_agent(timeout);
-    let mut req = agent.get(url.as_str());
-    if let Some(accept_header) = accept {
-        req = req.header("Accept", accept_header);
-    }
-    let response = req
-        .call()
-        .map_err(|e| anyhow!("HTTP request to {url} failed: {e}"))?;
-    let status = response.status().as_u16();
-    ensure!(
-        status == 200,
-        "Unexpected HTTP status {status} from {url} (redirects are disabled)"
-    );
-    if let Some(len_header) = response.headers().get("content-length") {
-        if let Ok(len_str) = len_header.to_str() {
-            if let Ok(len) = len_str.trim().parse::<u64>() {
-                ensure!(
-                    len <= limit,
-                    "Response from {url} exceeds size limit ({len} > {limit} bytes)"
-                );
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for attempt in 1..=MAX_FETCH_ATTEMPTS {
+        if attempt > 1 {
+            std::thread::sleep(Duration::from_millis(FETCH_RETRY_BASE_MS));
+        }
+        let mut req = agent.get(url.as_str());
+        if let Some(accept_header) = accept {
+            req = req.header("Accept", accept_header);
+        }
+        let response = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                let ctx_err = match &err {
+                    ureq::Error::StatusCode(status) => {
+                        anyhow!(
+                            "Unexpected HTTP status {status} from {url} (redirects are disabled)"
+                        )
+                    }
+                    _ => anyhow!("HTTP request to {url} failed: {err}"),
+                };
+                if is_retryable_ureq_error(&err) && attempt < MAX_FETCH_ATTEMPTS {
+                    last_err = Some(ctx_err);
+                    continue;
+                }
+                return Err(ctx_err);
+            }
+        };
+        let status = response.status().as_u16();
+        if status != 200 {
+            let err =
+                anyhow!("Unexpected HTTP status {status} from {url} (redirects are disabled)");
+            if is_retryable_status(status) && attempt < MAX_FETCH_ATTEMPTS {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        if let Some(len_header) = response.headers().get("content-length") {
+            if let Ok(len_str) = len_header.to_str() {
+                if let Ok(len) = len_str.trim().parse::<u64>() {
+                    ensure!(
+                        len <= limit,
+                        "Response from {url} exceeds size limit ({len} > {limit} bytes)"
+                    );
+                }
             }
         }
+        let mut body = Vec::new();
+        if let Err(err) = response
+            .into_body()
+            .into_reader()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut body)
+        {
+            let ctx_err =
+                anyhow::Error::new(err).context(format!("Failed reading response from {url}"));
+            if attempt < MAX_FETCH_ATTEMPTS {
+                last_err = Some(ctx_err);
+                continue;
+            }
+            return Err(ctx_err);
+        }
+        ensure!(
+            (body.len() as u64) <= limit,
+            "Response body from {url} exceeded {limit} bytes"
+        );
+        return Ok(body);
     }
-    let mut body = Vec::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut body)
-        .with_context(|| format!("Failed reading response from {url}"))?;
-    ensure!(
-        (body.len() as u64) <= limit,
-        "Response body from {url} exceeded {limit} bytes"
-    );
-    Ok(body)
+
+    Err(last_err.unwrap_or_else(|| anyhow!("HTTP request to {url} failed")))
 }
 
 fn invalidate_oci_manifest_cache(cache_key: &str) {
@@ -1237,57 +1370,145 @@ pub fn download_verified_detailed(
     }
 
     let agent = http_agent(Duration::from_secs(300));
-    let response = agent
-        .get(parsed_url.as_str())
-        .call()
-        .map_err(|e| anyhow!("Failed downloading {parsed_url}: {e}"))?;
-    let status = response.status().as_u16();
-    ensure!(
-        status == 200,
-        "Unexpected HTTP status {status} downloading {parsed_url} (redirects are disabled)"
-    );
-    if let Some(len_header) = response.headers().get("content-length") {
-        if let Ok(len_str) = len_header.to_str() {
-            if let Ok(len) = len_str.trim().parse::<u64>() {
-                ensure!(
-                    len == expected_size,
-                    "Content-Length mismatch: expected {expected_size} bytes, server reported {len}"
-                );
-            }
-        }
-    }
-
     let mut temp = NamedTempFile::new_in(cache_dir)
         .with_context(|| format!("Failed creating temp file in {}", cache_dir.display()))?;
-    let mut reader = response
-        .into_body()
-        .into_reader()
-        .take(expected_size.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32 * 1024];
     let mut downloaded = 0u64;
+    let mut consecutive_failures = 0u32;
+    let mut total_requests = 0u32;
+    let mut last_err: Option<anyhow::Error> = None;
 
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .with_context(|| format!("Failed reading stream from {parsed_url}"))?;
-        if n == 0 {
+    while downloaded < expected_size {
+        if consecutive_failures >= MAX_DOWNLOAD_ATTEMPTS
+            || total_requests >= MAX_DOWNLOAD_TOTAL_REQUESTS
+        {
             break;
         }
-        downloaded += n as u64;
-        ensure!(
-            downloaded <= expected_size && downloaded <= MAX_FIRMWARE_BYTES,
-            "Download exceeded expected size ({expected_size} bytes)"
-        );
-        temp.as_file_mut().write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        progress(downloaded, expected_size);
+        if total_requests > 0 {
+            std::thread::sleep(download_retry_delay(consecutive_failures));
+        }
+        total_requests += 1;
+
+        let mut req = agent
+            .get(parsed_url.as_str())
+            .header("Accept-Encoding", "identity");
+        if downloaded > 0 {
+            req = req.header("Range", format!("bytes={downloaded}-"));
+        }
+
+        let response = match req.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                let ctx_err = match &err {
+                    ureq::Error::StatusCode(status) => anyhow!(
+                        "Unexpected HTTP status {status} downloading {parsed_url} (redirects are disabled)"
+                    ),
+                    _ => anyhow!("Failed downloading {parsed_url}: {err}"),
+                };
+                if is_retryable_ureq_error(&err) {
+                    consecutive_failures += 1;
+                    last_err = Some(ctx_err);
+                    continue;
+                }
+                return Err(ctx_err);
+            }
+        };
+
+        let status = response.status().as_u16();
+        let expected_remaining = match (downloaded, status) {
+            (0, 200) => {
+                validate_content_length(response.headers(), expected_size)?;
+                expected_size
+            }
+            (offset, 206) if offset > 0 => {
+                validate_content_range(response.headers(), offset, expected_size)?;
+                let remaining = expected_size - offset;
+                validate_content_length(response.headers(), remaining)?;
+                remaining
+            }
+            (offset, 200) if offset > 0 => {
+                validate_content_length(response.headers(), expected_size)?;
+                temp.as_file_mut()
+                    .set_len(0)
+                    .context("Failed truncating temp file for full download restart")?;
+                temp.as_file_mut()
+                    .seek(SeekFrom::Start(0))
+                    .context("Failed rewinding temp file for full download restart")?;
+                hasher = Sha256::new();
+                downloaded = 0;
+                expected_size
+            }
+            (_, other) if is_retryable_status(other) => {
+                consecutive_failures += 1;
+                last_err = Some(anyhow!(
+                    "Unexpected HTTP status {other} downloading {parsed_url} (redirects are disabled)"
+                ));
+                continue;
+            }
+            (_, other) => {
+                anyhow::bail!(
+                    "Unexpected HTTP status {other} downloading {parsed_url} (redirects are disabled)"
+                );
+            }
+        };
+
+        let mut reader = response
+            .into_body()
+            .into_reader()
+            .take(expected_remaining.saturating_add(1));
+        let attempt_start = downloaded;
+        let mut stream_err: Option<anyhow::Error> = None;
+
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    stream_err = Some(
+                        anyhow::Error::new(e)
+                            .context(format!("Failed reading stream from {parsed_url}")),
+                    );
+                    break;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            downloaded += n as u64;
+            ensure!(
+                downloaded <= expected_size && downloaded <= MAX_FIRMWARE_BYTES,
+                "Download exceeded expected size ({expected_size} bytes)"
+            );
+            temp.as_file_mut().write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+            progress(downloaded, expected_size);
+        }
+
+        if downloaded == expected_size {
+            break;
+        }
+
+        let made_progress = downloaded.saturating_sub(attempt_start);
+        if made_progress >= DOWNLOAD_PROGRESS_RESET_BYTES {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+        }
+
+        last_err = Some(stream_err.unwrap_or_else(|| {
+            anyhow!("Downloaded size mismatch: expected {expected_size} bytes, got {downloaded}")
+        }));
     }
 
-    ensure!(
-        downloaded == expected_size,
-        "Downloaded size mismatch: expected {expected_size} bytes, got {downloaded}"
-    );
+    if downloaded != expected_size {
+        if let Some(err) = last_err {
+            return Err(err.context(format!(
+                "Download failed after {total_requests} request(s) at {downloaded}/{expected_size} bytes"
+            )));
+        }
+        anyhow::bail!("Downloaded size mismatch: expected {expected_size} bytes, got {downloaded}");
+    }
 
     let actual_sha = hex::encode(hasher.finalize());
     ensure!(
@@ -2464,6 +2685,297 @@ mod tests {
         );
 
         invalidate_oci_manifest_cache(&format!("{base}/"));
+        handle.join().unwrap();
+    }
+
+    fn read_request_headers(stream: &std::net::TcpStream) -> (String, BTreeMap<String, String>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        (request_line, headers)
+    }
+
+    fn make_test_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i.wrapping_mul(37)).wrapping_add(i >> 8) & 0xff) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn mock_http_download_resumes_with_206_after_mid_stream_drop() {
+        let payload = make_test_payload(128 * 1024);
+        let sha = hex::encode(Sha256::digest(&payload));
+        let size = payload.len() as u64;
+        let split = 40_000usize;
+        let payload_server = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            // Attempt 1: send partial 200 OK body then drop connection mid-stream.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let (req_line, headers) = read_request_headers(&stream);
+            assert!(req_line.contains("GET /fw.bin "), "req: {req_line}");
+            assert_eq!(
+                headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+            assert!(!headers.contains_key("range"));
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&payload_server[..split]).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+
+            // Attempt 2: honor Range header with 206 Partial Content.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let (req_line, headers) = read_request_headers(&stream);
+            assert!(req_line.contains("GET /fw.bin "), "req: {req_line}");
+            assert_eq!(
+                headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+            assert_eq!(
+                headers.get("range").map(String::as_str),
+                Some(format!("bytes={split}-").as_str())
+            );
+            let remaining = &payload_server[split..];
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split}-{}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                size - 1,
+                remaining.len()
+            );
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(remaining).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let mut updates = Vec::new();
+        let outcome = download_verified_detailed(
+            &format!("http://{addr}/fw.bin"),
+            &sha,
+            size,
+            cache.path(),
+            |done, total| updates.push((done, total)),
+        )
+        .unwrap();
+
+        handle.join().unwrap();
+        assert!(!outcome.cached);
+        assert_eq!(outcome.sha256, sha);
+        assert_eq!(outcome.size, size);
+        assert_eq!(fs::read(&outcome.path).unwrap(), payload);
+        assert_eq!(updates.last().copied(), Some((size, size)));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mock_http_download_restarts_when_200_ignores_range() {
+        let payload = make_test_payload(64 * 1024);
+        let sha = hex::encode(Sha256::digest(&payload));
+        let size = payload.len() as u64;
+        let split = 20_000usize;
+        let payload_server = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            // Attempt 1: send partial 200 OK body then drop connection.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let (_, headers) = read_request_headers(&stream);
+            assert_eq!(
+                headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&payload_server[..split]).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+
+            // Attempt 2: ignore Range header and return full 200 OK body.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let (_, headers) = read_request_headers(&stream);
+            assert_eq!(
+                headers.get("accept-encoding").map(String::as_str),
+                Some("identity")
+            );
+            assert_eq!(
+                headers.get("range").map(String::as_str),
+                Some(format!("bytes={split}-").as_str())
+            );
+            let hdr =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+            stream.write_all(hdr.as_bytes()).unwrap();
+            stream.write_all(&payload_server).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let cache = tempfile::tempdir().unwrap();
+        let outcome = download_verified_detailed(
+            &format!("http://{addr}/fw.bin"),
+            &sha,
+            size,
+            cache.path(),
+            |_, _| {},
+        )
+        .unwrap();
+
+        handle.join().unwrap();
+        assert!(!outcome.cached);
+        assert_eq!(outcome.sha256, sha);
+        assert_eq!(outcome.size, size);
+        assert_eq!(fs::read(&outcome.path).unwrap(), payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mock_http_download_rejects_invalid_content_range_on_206() {
+        let payload = make_test_payload(32 * 1024);
+        let sha = hex::encode(Sha256::digest(&payload));
+        let size = payload.len() as u64;
+        let split = 8_192usize;
+
+        let bad_headers = [
+            Some(format!("bytes 999-{}/{size}", size - 1)),
+            Some(format!("bytes {split}-{}/{}", size - 1, size + 1)),
+            Some(format!("bytes {split}-{}/{size}", size - 2)),
+            None,
+        ];
+
+        for bad_content_range in bad_headers {
+            let payload_server = payload.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_clone = Arc::clone(&hits);
+            let handle = thread::spawn(move || {
+                // Attempt 1: send partial 200 OK then drop.
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = read_request_headers(&stream);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(hdr.as_bytes()).unwrap();
+                stream.write_all(&payload_server[..split]).unwrap();
+                stream.flush().unwrap();
+                drop(stream);
+
+                // Attempt 2: return 206 with invalid/missing Content-Range.
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let _ = read_request_headers(&stream);
+                let remaining = &payload_server[split..];
+                let mut hdr = String::from("HTTP/1.1 206 Partial Content\r\n");
+                if let Some(cr) = bad_content_range {
+                    hdr.push_str(&format!("Content-Range: {cr}\r\n"));
+                }
+                hdr.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    remaining.len()
+                ));
+                stream.write_all(hdr.as_bytes()).unwrap();
+                stream.write_all(remaining).unwrap();
+                stream.flush().unwrap();
+            });
+
+            let cache = tempfile::tempdir().unwrap();
+            let err = download_verified_detailed(
+                &format!("http://{addr}/fw.bin"),
+                &sha,
+                size,
+                cache.path(),
+                |_, _| {},
+            )
+            .unwrap_err();
+            handle.join().unwrap();
+
+            assert!(
+                err.to_string().contains("Content-Range"),
+                "expected Content-Range error, got: {err}"
+            );
+            assert!(!cache.path().join(format!("{sha}.bin")).exists());
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[test]
+    fn mock_http_fetch_bounded_retries_transient_error_and_fails_on_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            // Attempt 1: drop connection immediately (transient transport error).
+            let (stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = read_request_headers(&stream);
+            drop(stream);
+
+            // Attempt 2: return 503 Service Unavailable (retryable).
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = read_request_headers(&stream);
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+
+            // Attempt 3: return 200 OK.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = read_request_headers(&stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+
+            // Separate call returning 404 must not retry.
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = read_request_headers(&stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let ok_url = Url::parse(&format!("http://{addr}/ok")).unwrap();
+        let body = fetch_bounded(&ok_url, 1024, Duration::from_secs(5)).unwrap();
+        assert_eq!(body, b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let missing_url = Url::parse(&format!("http://{addr}/missing")).unwrap();
+        let err = fetch_bounded(&missing_url, 1024, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("404"), "unexpected error: {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
         handle.join().unwrap();
     }
 

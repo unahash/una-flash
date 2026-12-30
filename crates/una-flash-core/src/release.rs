@@ -1,4 +1,4 @@
-//! Release verification and SD card preparation for Antminer Z15 / Z15e / Z15j controllers.
+//! Release verification and SD card preparation for Antminer Z15 / Z15e / Z15j and Z11 / Z11e / Z11j controllers.
 
 use crate::catalog::is_lowercase_sha256;
 use crate::digest;
@@ -71,14 +71,18 @@ pub struct Release {
 }
 
 fn is_valid_runtime_name(name: &str) -> bool {
-    // Keep compatibility with existing U-Boot image headers on published Z15/Zynq images.
+    // Keep compatibility with existing U-Boot image headers on published Zynq images.
     name.starts_with("UNAos Z15e ")
         || name.starts_with("UNA OS v2 Z15e runtime")
         || name == "UNA OS v2 Z15"
         || name.starts_with("UNA OS v2 Z15 ")
+        || name == "UNA OS v2 Z11"
+        || name.starts_with("UNA OS v2 Z11 ")
         || name.starts_with("UNA OS v2 Zynq")
         || name == "UNA OS Z15"
         || name.starts_with("UNA OS Z15 ")
+        || name == "UNA OS Z11"
+        || name.starts_with("UNA OS Z11 ")
         || name.starts_with("UNA OS Zynq")
         || name.starts_with("UNA OS update ")
 }
@@ -88,8 +92,10 @@ fn is_valid_public_recovery_name(name: &str) -> bool {
         name,
         "UNA OS v2 Zynq recovery"
             | "UNA OS v2 Z15 recovery"
+            | "UNA OS v2 Z11 recovery"
             | "UNA OS Zynq recovery"
             | "UNA OS Z15 recovery"
+            | "UNA OS Z11 recovery"
     )
 }
 
@@ -244,13 +250,32 @@ fn verify_archive_manifest(
         "Signed manifest.json contains no file digests"
     );
 
-    if let (Some(want_model), Some(manifest_model)) = (expected_model, manifest.model.as_deref()) {
-        ensure!(
-            manifest_model.eq_ignore_ascii_case(want_model)
-                || manifest_model.eq_ignore_ascii_case("z15-family")
-                || manifest_model.eq_ignore_ascii_case("z15"),
-            "Signed manifest model '{manifest_model}' does not match requested model '{want_model}'"
-        );
+    if let Some(manifest_model) = manifest.model.as_deref() {
+        if let Some(want_model) = expected_model {
+            let family_ok = match want_model {
+                "z15" | "z15e" | "z15j" => {
+                    manifest_model.eq_ignore_ascii_case("z15-family")
+                        || manifest_model.eq_ignore_ascii_case("z15")
+                }
+                "z11" | "z11e" | "z11j" => {
+                    manifest_model.eq_ignore_ascii_case("z11-family")
+                        || manifest_model.eq_ignore_ascii_case("z11")
+                }
+                _ => false,
+            };
+            ensure!(
+                manifest_model.eq_ignore_ascii_case(want_model) || family_ok,
+                "Signed manifest model '{manifest_model}' does not match requested model '{want_model}'"
+            );
+        } else {
+            ensure!(
+                matches!(
+                    manifest_model.to_ascii_lowercase().as_str(),
+                    "z15" | "z15e" | "z15j" | "z15-family" | "z11" | "z11e" | "z11j" | "z11-family"
+                ),
+                "Unsupported signed manifest model '{manifest_model}'"
+            );
+        }
     }
 
     // Require every verified boot/rootfs member (including both ramdisks) to be pinned in manifest.files.
@@ -326,17 +351,39 @@ fn verify_public_release_with_hashes_and_key(
     verifying_key: &VerifyingKey,
     options: ReleaseVerifyOptions,
 ) -> Result<()> {
-    ensure!(
-        matches!(model, "z15" | "z15e" | "z15j"),
-        "Unsupported public manual-NAND model: {model}"
-    );
+    verify_public_release_inner(
+        path,
+        expected_sha256,
+        Some(model),
+        kernel_sha256,
+        dtb_sha256,
+        verifying_key,
+        options,
+    )
+}
+
+fn verify_public_release_inner(
+    path: &Path,
+    expected_sha256: &str,
+    expected_model: Option<&str>,
+    kernel_sha256: &str,
+    dtb_sha256: &str,
+    verifying_key: &VerifyingKey,
+    options: ReleaseVerifyOptions,
+) -> Result<()> {
+    if let Some(model) = expected_model {
+        ensure!(
+            matches!(model, "z15" | "z15e" | "z15j" | "z11" | "z11e" | "z11j"),
+            "Unsupported public manual-NAND model: {model}"
+        );
+    }
     let (_, mut z) = open_verified_zip(path, expected_sha256)?;
     validate_archive_entry_names(&z)?;
 
     let candidate = member(&mut z, "bin/uramdisk.image.gz", SLOT)?;
     ensure!(
         is_valid_runtime_name(image_name(&candidate)?),
-        "Expected a UNA OS Z15 runtime"
+        "Expected a UNA OS Zynq runtime"
     );
     let uimage = member(&mut z, "bin/uImage", 8 * MIB)?;
     let dtb = member(&mut z, "devicetree.dtb", MIB)?;
@@ -344,7 +391,7 @@ fn verify_public_release_with_hashes_and_key(
     let dtb_sha = digest(&dtb);
     ensure!(
         uimage_sha == kernel_sha256 && dtb_sha == dtb_sha256,
-        "Unsupported Z15 family kernel or device tree"
+        "Unsupported Zynq family kernel or device tree"
     );
     let env = member(&mut z, "uEnv.txt", 4096)?;
     ensure!(
@@ -378,7 +425,7 @@ fn verify_public_release_with_hashes_and_key(
         &mut z,
         verifying_key,
         options,
-        Some(model),
+        expected_model,
         &verified_digests,
     )?;
     Ok(())
@@ -625,10 +672,10 @@ fn prepare_sd_dir_with_hashes_and_key(
     );
     validate_sd_directory_contents(dest, options.allow_non_empty)?;
 
-    verify_public_release_with_hashes_and_key(
+    verify_public_release_inner(
         firmware,
         expected_sha256,
-        "z15",
+        None,
         kernel_sha256,
         dtb_sha256,
         verifying_key,
@@ -745,7 +792,7 @@ impl Release {
         let candidate = member(&mut z, "bin/uramdisk.image.gz", SLOT)?;
         ensure!(
             is_valid_runtime_name(image_name(&candidate)?),
-            "Expected a UNA OS Z15 runtime"
+            "Expected a UNA OS Zynq runtime"
         );
         let uimage = member(&mut z, "bin/uImage", 8 * MIB)?;
         let dtb = member(&mut z, "devicetree.dtb", MIB)?;
@@ -753,7 +800,7 @@ impl Release {
         let dtb_sha = digest(&dtb);
         ensure!(
             uimage_sha == kernel_sha256 && dtb_sha == dtb_sha256,
-            "Unsupported Z15 family kernel or device tree"
+            "Unsupported Zynq family kernel or device tree"
         );
         let env = member(&mut z, "uEnv.txt", 4096)?;
         ensure!(
@@ -834,6 +881,24 @@ mod tests {
         extra: &[(&str, &[u8])],
         sign_with: Option<&SigningKey>,
     ) -> (String, String, String) {
+        write_public_zip_with_model(
+            path,
+            runtime_name,
+            recovery_name,
+            extra,
+            sign_with,
+            Some("z15-family"),
+        )
+    }
+
+    fn write_public_zip_with_model(
+        path: &Path,
+        runtime_name: &[u8],
+        recovery_name: &[u8],
+        extra: &[(&str, &[u8])],
+        sign_with: Option<&SigningKey>,
+        manifest_model: Option<&str>,
+    ) -> (String, String, String) {
         let kernel = b"fixture-kernel";
         let dtb = b"fixture-dtb";
         let runtime_img = named_image(runtime_name, b"runtime");
@@ -866,7 +931,7 @@ mod tests {
             let manifest = ReleaseManifest {
                 schema_version: Some(1),
                 version: Some("2.0.0".into()),
-                model: Some("z15-family".into()),
+                model: manifest_model.map(str::to_owned),
                 files: manifest_files,
             };
             let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
@@ -889,10 +954,14 @@ mod tests {
             "UNA OS v2 Z15e runtime r80",
             "UNA OS v2 Z15",
             "UNA OS v2 Z15 runtime",
+            "UNA OS v2 Z11",
+            "UNA OS v2 Z11 runtime",
             "UNA OS v2 Zynq",
             "UNA OS v2 Zynq runtime",
             "UNA OS Z15",
             "UNA OS Z15 runtime",
+            "UNA OS Z11",
+            "UNA OS Z11 runtime",
             "UNA OS Zynq runtime",
             "UNA OS update 2.0.0",
         ] {
@@ -1291,5 +1360,119 @@ mod tests {
             .is_err());
             assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
         }
+    }
+
+    #[test]
+    fn z11_family_verification_cross_family_rejection_and_prepare_sd() {
+        let key = test_signing_key();
+        let vk = key.verifying_key();
+        let temp = tempfile::tempdir().unwrap();
+        let mut boot = vec![0u8; 0x30];
+        boot[0x20..0x28].copy_from_slice(b"\x66\x55\x99\xaaXNLX");
+
+        let z11_path = temp.path().join("z11-signed.zip");
+        let (z11_sha, z11_k, z11_d) = write_public_zip_with_model(
+            &z11_path,
+            b"UNA OS Z11 runtime",
+            b"UNA OS Z11 recovery",
+            &[("BOOT.bin", &boot)],
+            Some(&key),
+            Some("z11"),
+        );
+
+        // Z11 archive validates for z11, z11e, and z11j.
+        for model in ["z11", "z11e", "z11j"] {
+            verify_public_release_with_hashes_and_key(
+                &z11_path,
+                &z11_sha,
+                model,
+                &z11_k,
+                &z11_d,
+                &vk,
+                ReleaseVerifyOptions::default(),
+            )
+            .unwrap();
+        }
+
+        // Cross-family rejection: Z11 manifest rejected for Z15 family models.
+        for model in ["z15", "z15e", "z15j"] {
+            let err = verify_public_release_with_hashes_and_key(
+                &z11_path,
+                &z11_sha,
+                model,
+                &z11_k,
+                &z11_d,
+                &vk,
+                ReleaseVerifyOptions::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("does not match requested model"));
+        }
+
+        // Cross-family rejection: Z15 manifest rejected for Z11 family models.
+        let z15_path = temp.path().join("z15-signed.zip");
+        let (z15_sha, z15_k, z15_d) = write_public_zip_with_model(
+            &z15_path,
+            b"UNA OS Z15 runtime",
+            b"UNA OS Z15 recovery",
+            &[("BOOT.bin", &boot)],
+            Some(&key),
+            Some("z15"),
+        );
+        for model in ["z11", "z11e", "z11j"] {
+            let err = verify_public_release_with_hashes_and_key(
+                &z15_path,
+                &z15_sha,
+                model,
+                &z15_k,
+                &z15_d,
+                &vk,
+                ReleaseVerifyOptions::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("does not match requested model"));
+        }
+
+        // prepare_sd succeeds on a signed Z11 archive.
+        let sd = temp.path().join("sd-z11");
+        std::fs::create_dir(&sd).unwrap();
+        let extracted = prepare_sd_dir_with_hashes_and_key(
+            &z11_path,
+            &z11_sha,
+            &sd,
+            &z11_k,
+            &z11_d,
+            &vk,
+            SdPrepareOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(extracted.len(), 6);
+        for file in SD_BOOT_FILES {
+            assert!(sd.join(file).is_file(), "missing extracted {file}");
+        }
+
+        // Unsupported model in manifest fails when expected_model is None (prepare_sd).
+        let bad_model_path = temp.path().join("s19-signed.zip");
+        let (bad_sha, bad_k, bad_d) = write_public_zip_with_model(
+            &bad_model_path,
+            b"UNA OS Zynq runtime",
+            b"UNA OS Zynq recovery",
+            &[],
+            Some(&key),
+            Some("s19"),
+        );
+        let bad_sd = temp.path().join("sd-bad");
+        std::fs::create_dir(&bad_sd).unwrap();
+        let err = prepare_sd_dir_with_hashes_and_key(
+            &bad_model_path,
+            &bad_sha,
+            &bad_sd,
+            &bad_k,
+            &bad_d,
+            &vk,
+            SdPrepareOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unsupported signed manifest model"));
     }
 }

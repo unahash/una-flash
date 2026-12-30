@@ -108,6 +108,8 @@ pub struct Esp32Release {
     pub bootloader: Option<Esp32Artifact>,
     #[serde(rename = "partitionTable", default)]
     pub partition_table: Option<Esp32Artifact>,
+    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,17 +539,47 @@ fn is_loopback_http(url: &Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1"))
 }
 
+fn is_valid_oci_blob_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v2/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    // Require /v2/<repo...>/blobs/sha256:<64-lowercase-hex>
+    if segments.len() < 3 {
+        return false;
+    }
+    let Some((digest, prefix)) = segments.split_last() else {
+        return false;
+    };
+    let Some((blobs_seg, repo_segs)) = prefix.split_last() else {
+        return false;
+    };
+    if *blobs_seg != "blobs" || repo_segs.is_empty() {
+        return false;
+    }
+    if !repo_segs.iter().all(|seg| {
+        !seg.is_empty()
+            && *seg != "."
+            && *seg != ".."
+            && seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    }) {
+        return false;
+    }
+    digest
+        .strip_prefix("sha256:")
+        .is_some_and(is_lowercase_sha256)
+}
+
 fn validate_safe_path(path: &str) -> Result<()> {
-    ensure!(
-        path.starts_with('/')
-            && path.len() > 1
-            && !path.contains("..")
-            && !path.contains("//")
-            && path.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'~')
-            }),
-        "Invalid URL path: {path}"
-    );
+    let basic_ok =
+        path.starts_with('/') && path.len() > 1 && !path.contains("..") && !path.contains("//");
+    let chars_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b'~'))
+        || is_valid_oci_blob_path(path);
+    ensure!(basic_ok && chars_ok, "Invalid URL path: {path}");
     Ok(())
 }
 
@@ -1290,6 +1322,59 @@ mod tests {
         )
         .is_ok());
 
+        let valid_sha = "a".repeat(64);
+        assert!(validate_download_url(
+            &format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{valid_sha}"),
+            false,
+            false
+        )
+        .is_ok());
+        assert!(validate_download_url(
+            &format!("https://hub.unahash.com/v2/una/blobs/sha256:{valid_sha}"),
+            false,
+            false
+        )
+        .is_ok());
+        for bad_oci in [
+            "https://hub.unahash.com/v2/evil:colon/file.bin".to_owned(),
+            format!("https://hub.unahash.com/v2/evil:colon/blobs/sha256:{valid_sha}"),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/manifests/sha256:{valid_sha}"
+            ),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{valid_sha}/extra"
+            ),
+            "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:abc:def".to_owned(),
+            format!("https://hub.unahash.com/v2/blobs/sha256:{valid_sha}"),
+            format!("https://hub.unahash.com/v2/UNA/firmwares/una-axe/blobs/sha256:{valid_sha}"),
+            format!("https://hub.unahash.com/v2/una/../una-axe/blobs/sha256:{valid_sha}"),
+            format!("https://hub.unahash.com/v2/una/./blobs/sha256:{valid_sha}"),
+            format!("https://hub.unahash.com/v2/una//blobs/sha256:{valid_sha}"),
+            format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha512:{valid_sha}"),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                "A".repeat(64)
+            ),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                "a".repeat(63)
+            ),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                "a".repeat(65)
+            ),
+            format!(
+                "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{}",
+                "g".repeat(64)
+            ),
+            format!("https://evil.example/v2/una/firmwares/una-axe/blobs/sha256:{valid_sha}"),
+        ] {
+            assert!(
+                validate_download_url(&bad_oci, true, false).is_err(),
+                "expected rejection for {bad_oci}"
+            );
+        }
+
         // Catalog origin must strictly allow only releases.unahash.com and hub.unahash.com.
         assert!(validate_origin("https://releases.unahash.com").is_ok());
         assert!(validate_origin("https://hub.unahash.com").is_ok());
@@ -1666,6 +1751,9 @@ mod tests {
         assert_eq!(cat.releases[0].chip, "esp32s3");
         assert!(cat.releases[0].bootloader.is_some());
         assert!(cat.releases[0].partition_table.is_some());
+        assert!(cat.releases[0].oci_ref.is_none());
+        let reserialized = serde_json::to_value(&cat.releases[0]).unwrap();
+        assert!(reserialized.get("ociRef").is_none());
 
         // Unsigned, bad chip, bad kind, bad URL all fail closed
         assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
@@ -1688,6 +1776,105 @@ mod tests {
         let out2 = download_esp32_artifact(&artifact, cache.path(), |_, _| {}).unwrap();
         assert!(out2.cached);
         assert_eq!(out2.path, out1.path);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mock_http_fetch_esp32_catalog_oci_ref_and_download_blob() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[44u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let app_payload = b"ESP32-S3 UNA Axe OCI blob fixture".to_vec();
+        let app_sha = hex::encode(Sha256::digest(&app_payload));
+        let merged_sha = "b".repeat(64);
+        let bl_sha = "c".repeat(64);
+        let pt_sha = "d".repeat(64);
+        let oci_ref = "hub.unahash.com/una/firmwares/una-axe:1.2.3";
+
+        let sample_oci = serde_json::json!({
+            "schemaVersion": 1,
+            "models": [
+                { "id": "nerdqaxe-pp", "name": "NerdQAxe++ (4x BM1370)" }
+            ],
+            "releases": [
+                {
+                    "id": "una-axe-1.2.3",
+                    "version": "1.2.3",
+                    "channel": "stable",
+                    "kind": "esp32-s3",
+                    "chip": "esp32s3",
+                    "boards": ["nerdqaxe-pp"],
+                    "ociRef": oci_ref,
+                    "app": {
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{app_sha}"),
+                        "sha256": app_sha,
+                        "size": app_payload.len() as u64
+                    },
+                    "merged": {
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{merged_sha}"),
+                        "sha256": merged_sha,
+                        "size": 1024 * 1024
+                    },
+                    "bootloader": {
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{bl_sha}"),
+                        "sha256": bl_sha,
+                        "size": 24 * 1024
+                    },
+                    "partitionTable": {
+                        "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{pt_sha}"),
+                        "sha256": pt_sha,
+                        "size": 4096
+                    }
+                }
+            ]
+        });
+        let oci_json = serde_json::to_string(&sample_oci).unwrap();
+        let blob_path = format!("/v2/una/firmwares/una-axe/blobs/sha256:{app_sha}");
+
+        let (origin, _, handle) = spawn_mock_server(vec![
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                sign_test_envelope(&oci_json, &signing_key),
+                None,
+            ),
+            (blob_path.clone(), 200, app_payload.clone(), None),
+        ]);
+
+        let cat = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
+        assert_eq!(cat.releases.len(), 1);
+        assert_eq!(cat.releases[0].oci_ref.as_deref(), Some(oci_ref));
+        assert!(cat.releases[0]
+            .app
+            .url
+            .starts_with("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:"));
+
+        let reserialized = serde_json::to_value(&cat.releases[0]).unwrap();
+        assert_eq!(
+            reserialized.get("ociRef").and_then(|v| v.as_str()),
+            Some(oci_ref)
+        );
+
+        let artifact = Esp32Artifact {
+            url: format!("{origin}{blob_path}"),
+            sha256: app_sha.clone(),
+            size: app_payload.len() as u64,
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let out1 = download_esp32_artifact(&artifact, cache.path(), |_, _| {}).unwrap();
+        assert!(!out1.cached);
+        assert_eq!(out1.sha256, app_sha);
+        assert_eq!(out1.path.extension().and_then(|e| e.to_str()), Some("bin"));
+        assert_eq!(
+            out1.path.file_name().and_then(|n| n.to_str()),
+            Some(format!("{app_sha}.bin").as_str())
+        );
+        assert_eq!(fs::read(&out1.path).unwrap(), app_payload);
+
+        let out2 = download_esp32_artifact(&artifact, cache.path(), |_, _| {}).unwrap();
+        assert!(out2.cached);
+        assert_eq!(out2.path, out1.path);
+        assert_eq!(out2.sha256, app_sha);
 
         handle.join().unwrap();
     }

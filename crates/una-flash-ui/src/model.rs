@@ -825,6 +825,7 @@ mod tests {
             },
             bootloader: None,
             partition_table: None,
+            oci_ref: None,
         };
         let mut rels = [
             mk_rel("r1", "1.0.0-rc.1", "rc"),

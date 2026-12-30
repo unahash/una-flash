@@ -448,8 +448,14 @@ mod tests {
             b"v"
         );
         let index = |s: &str| ssh.commands.iter().position(|v| v.contains(s)).unwrap();
-        assert!(index(" -s -- snapshot ") < index("/job.sh"));
-        assert!(index("/candidate.img") < index("/bin/sh -c"));
+        let write_index = |suffix: &str| {
+            ssh.commands
+                .iter()
+                .position(|v| v.starts_with("cat > ") && v.ends_with(suffix))
+                .unwrap()
+        };
+        assert!(index(" -s -- snapshot ") < write_index("/job.sh"));
+        assert!(write_index("/candidate.img") < index("/bin/sh -c"));
     }
     #[test]
     fn corrupt_snapshot_never_detaches_or_transfers_candidate() {

@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-label="UNA Flash Verification and Flashing Pipeline">
+  <title>UNA Flash Verification and Flashing Pipeline</title>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#e8e1d2" stroke-width="1" opacity="0.75"/>
+    </pattern>
+    <radialGradient id="glow-brand" cx="88%" cy="14%" r="45%">
+      <stop offset="0%" stop-color="#be3f1c" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#be3f1c" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-mint" cx="12%" cy="92%" r="42%">
+      <stop offset="0%" stop-color="#16795a" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#16795a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="top-accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#be3f1c"/>
+      <stop offset="35%" stop-color="#a83415"/>
+      <stop offset="70%" stop-color="#16795a" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#16795a" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="frame-clip">
+      <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="16"/>
+    </clipPath>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#6b6257"/>
+    </marker>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#a83415"/>
+    </marker>
+    <marker id="arr-mint" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#16795a"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#5b468f"/>
+    </marker>
+    
+  </defs>
+  <g clip-path="url(#frame-clip)">
+    <rect width="1200" height="420" fill="#fbf8f1"/>
+    <rect width="1200" height="420" fill="url(#grid)"/>
+    <rect width="1200" height="420" fill="url(#glow-brand)"/>
+    <rect width="1200" height="420" fill="url(#glow-mint)"/>
+    <rect x="0" y="0" width="1200" height="3" fill="url(#top-accent)"/>
+    
+    <g transform="translate(36 22)">
+      <circle cx="5" cy="6" r="3.5" fill="#be3f1c"/>
+      <text x="16" y="10" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.4" fill="#80776a">CRYPTOGRAPHIC FLASHING PIPELINE</text>
+      <text x="0" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1e1d1a">Fail-Closed Verification &amp; Atomic Deployment Flow</text>
+    </g>
+    <rect x="892" y="28" width="272" height="24" rx="12.0" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/><circle cx="906.5" cy="40.0" r="3.2" fill="#a83415"/><text x="916" y="43.9" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11" font-weight="600" fill="#a83415">ED25519 + SHA-256 · ZERO REDIRECTS</text>
+
+    <!-- STAGE 1: RELEASE SOURCE -->
+    <rect x="36" y="106" width="230" height="226" rx="12" fill="#ffffff" stroke="#beb4a0" stroke-width="1.2"/>
+    <text x="52" y="132" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#80776a">STAGE 1 · INPUT</text>
+    <text x="52" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1e1d1a">Release Source</text>
+    <line x1="52" y1="166" x2="250" y2="166" stroke="#d6cebe" stroke-width="1"/>
+
+    <rect x="52" y="178" width="198" height="60" rx="8" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+    <text x="64" y="198" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11" font-weight="700" fill="#1e1d1a">Signed Catalog</text>
+    <text x="64" y="214" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">catalog-v1 / v2.json</text>
+    <text x="64" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#80776a">releases / hub.unahash.com</text>
+
+    <rect x="52" y="250" width="198" height="64" rx="8" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+    <text x="64" y="270" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11" font-weight="700" fill="#1e1d1a">Local Manual-NAND</text>
+    <text x="64" y="286" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">ZIP + expected SHA-256</text>
+    <text x="64" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#80776a">Bounded ≤ 96 MiB · 0 redirects</text>
+
+    <!-- STAGE 2: ED25519 + SHA-256 GATE -->
+    <rect x="316" y="88" width="274" height="262" rx="12" fill="#ffffff" stroke="#e4b4a3" stroke-width="1.6"/>
+    <rect x="332" y="102" width="144" height="20" rx="10" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/>
+    <text x="404" y="115.5" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" font-weight="700" fill="#a83415">FAIL-CLOSED GATE</text>
+    <text x="332" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1e1d1a">Ed25519 + SHA-256</text>
+    <line x1="332" y1="158" x2="574" y2="158" stroke="#d6cebe" stroke-width="1"/>
+
+    <g font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5">
+      <rect x="332" y="170" width="242" height="34" rx="7" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/>
+      <text x="344" y="191" font-weight="700" fill="#146b50">✓ Pinned Ed25519 Public Key</text>
+
+      <rect x="332" y="212" width="242" height="34" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+      <text x="344" y="233" fill="#1e1d1a">✓ Detached manifest.sig Check</text>
+
+      <rect x="332" y="254" width="242" height="34" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+      <text x="344" y="275" fill="#1e1d1a">✓ Full Member SHA-256 Digests</text>
+
+      <rect x="332" y="296" width="242" height="38" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+      <text x="344" y="313" fill="#1e1d1a">✓ ARM U-Boot Header &amp; CRC32</text>
+      <text x="344" y="327" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#80776a">Blocks path traversal &amp; bad entries</text>
+    </g>
+
+    <!-- BRANCH A: SSH ATOMIC NAND -->
+    <rect x="644" y="78" width="520" height="144" rx="12" fill="#ffffff" stroke="#beb4a0" stroke-width="1.2"/>
+    <text x="660" y="102" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#a83415">BRANCH A · PURE-RUST SSH (russh + ring)</text>
+    <text x="660" y="124" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#1e1d1a">Atomic Controller NAND Transaction</text>
+    <text x="660" y="140" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#575046">Stock Z15/Z15e/Z15j or UNA OS (embedded una-mtd-helper) · Auto-restores backup on failure</text>
+    <rect x="660" y="148" width="88" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="704" y="170" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#1e1d1a">1. Stop</text><text x="704" y="188" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">cgminer</text>
+    <line x1="749" y1="175" x2="757" y2="175" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="758" y="148" width="88" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="802" y="170" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#1e1d1a">2. Backup</text><text x="802" y="188" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">mtd1 -&gt; RAM</text>
+    <line x1="847" y1="175" x2="855" y2="175" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="856" y="148" width="88" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="900" y="170" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#1e1d1a">3. Flash</text><text x="900" y="188" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">erase+write</text>
+    <line x1="945" y1="175" x2="953" y2="175" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="954" y="148" width="88" height="54" rx="7" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><text x="998" y="170" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#146b50">4. Verify</text><text x="998" y="188" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">32MiB SHA</text>
+    <line x1="1043" y1="175" x2="1051" y2="175" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="1052" y="148" width="88" height="54" rx="7" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/><text x="1096" y="170" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10.5" font-weight="700" fill="#a83415">5. Guard</text><text x="1096" y="188" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#575046">rollback</text>
+
+    <!-- BRANCH B: SAFE FAT32 SD PREP -->
+    <rect x="644" y="242" width="520" height="144" rx="12" fill="#ffffff" stroke="#beb4a0" stroke-width="1.2"/>
+    <text x="660" y="266" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#146b50">BRANCH B · OFFLINE RECOVERY MEDIA</text>
+    <text x="660" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#1e1d1a">Safe FAT32 SD Card Preparation</text>
+    <text x="660" y="304" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="11" fill="#575046">Sets una_clean_installer=1 · Verifies mtd1 readback on controller boot via /opt/una/bin/una-nand</text>
+    <rect x="660" y="312" width="114" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="717" y="334" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#1e1d1a">Removable Check</text><text x="717" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#575046">OS-native drive</text>
+    <line x1="775" y1="339" x2="783" y2="339" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="784" y="312" width="114" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="841" y="334" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#1e1d1a">No Symlinks</text><text x="841" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#575046">Block / &amp; $HOME</text>
+    <line x1="899" y1="339" x2="907" y2="339" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="908" y="312" width="114" height="54" rx="7" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><text x="965" y="334" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#1e1d1a">Clean Extract</text><text x="965" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#575046">Stale files wiped</text>
+    <line x1="1023" y1="339" x2="1031" y2="339" stroke="#6b6257" stroke-width="1.4" marker-end="url(#arr)"/>
+    <rect x="1032" y="312" width="114" height="54" rx="7" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><text x="1089" y="334" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#146b50">On-Device Boot</text><text x="1089" y="352" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="9.5" fill="#575046">una-nand verify</text>
+
+    <!-- CONNECTORS -->
+    <line x1="268" y1="219" x2="314" y2="219" stroke="#a83415" stroke-width="2" marker-end="url(#arr-brand)"/>
+    <!-- Split from Stage 2 to Branch A & Branch B -->
+    <path d="M 590 192 L 616 192 L 616 150 L 642 150" fill="none" stroke="#a83415" stroke-width="1.8" marker-end="url(#arr-brand)"/>
+    <path d="M 590 246 L 616 246 L 616 314 L 642 314" fill="none" stroke="#16795a" stroke-width="1.8" marker-end="url(#arr-mint)"/>
+    
+  </g>
+  <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="16" fill="none" stroke="#d6cebe" stroke-width="1.5"/>
+</svg>

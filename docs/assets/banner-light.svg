@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="240" viewBox="0 0 1200 240" role="img" aria-label="UNA Flash — Cross-Platform Installer &amp; Ed25519 Verifier for Antminer Z15 Series">
+  <title>UNA Flash — Cross-Platform Installer &amp; Ed25519 Verifier for Antminer Z15 Series</title>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#e8e1d2" stroke-width="1" opacity="0.75"/>
+    </pattern>
+    <radialGradient id="glow-brand" cx="88%" cy="14%" r="45%">
+      <stop offset="0%" stop-color="#be3f1c" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#be3f1c" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-mint" cx="12%" cy="92%" r="42%">
+      <stop offset="0%" stop-color="#16795a" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#16795a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="top-accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#be3f1c"/>
+      <stop offset="35%" stop-color="#a83415"/>
+      <stop offset="70%" stop-color="#16795a" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#16795a" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="frame-clip">
+      <rect x="0.75" y="0.75" width="1198.5" height="238.5" rx="16"/>
+    </clipPath>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#6b6257"/>
+    </marker>
+    <marker id="arr-brand" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#a83415"/>
+    </marker>
+    <marker id="arr-mint" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#16795a"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#5b468f"/>
+    </marker>
+    
+  </defs>
+  <g clip-path="url(#frame-clip)">
+    <rect width="1200" height="240" fill="#fbf8f1"/>
+    <rect width="1200" height="240" fill="url(#grid)"/>
+    <rect width="1200" height="240" fill="url(#glow-brand)"/>
+    <rect width="1200" height="240" fill="url(#glow-mint)"/>
+    <rect x="0" y="0" width="1200" height="3" fill="url(#top-accent)"/>
+    
+    <g transform="translate(48 52) scale(1.2308)">
+      <rect width="52" height="52" rx="9" fill="#be3f1c"/>
+      <g transform="translate(3.5 13)" fill="none" stroke="#fff5e9" stroke-width="7.2" stroke-linecap="butt">
+        <path d="M3 2v12c0 6 3.6 10 9.7 10s9.7-4 9.7-10V2"/>
+        <path d="M3 2v12c0 6 3.6 10 9.7 10s9.7-4 9.7-10V2" transform="rotate(180 22.4 13)"/>
+      </g>
+    </g>
+    <text x="132" y="72" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.6" fill="#a83415">unahash/una-flash</text>
+    <text x="130" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="40" font-weight="800" letter-spacing="-0.4" fill="#1e1d1a">UNA Flash</text>
+    <text x="48" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="16.5" font-weight="400" fill="#575046">Cross-Platform Installer &amp; Ed25519 Verifier for Antminer Z15 Series</text>
+    <rect x="48" y="174" width="134" height="28" rx="14.0" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/><circle cx="64.5" cy="188.0" r="3.2" fill="#a83415"/><text x="74" y="192.0" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11.5" font-weight="600" fill="#a83415">AGPL-3.0-only</text>
+    <rect x="192" y="174" width="134" height="28" rx="14.0" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/><circle cx="208.5" cy="188.0" r="3.2" fill="#80776a"/><text x="218" y="192.0" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11.5" font-weight="600" fill="#575046">Pure-Rust SSH</text>
+    <rect x="336" y="174" width="178" height="28" rx="14.0" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="352.5" cy="188.0" r="3.2" fill="#16795a"/><text x="362" y="192.0" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11.5" font-weight="600" fill="#146b50">Ed25519 Fail-Closed</text>
+    <rect x="524" y="174" width="185" height="28" rx="14.0" fill="#f1eef9" stroke="#cfc4eb" stroke-width="1"/><circle cx="540.5" cy="188.0" r="3.2" fill="#5b468f"/><text x="550" y="192.0" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="11.5" font-weight="600" fill="#513d82">Atomic NAND Rollback</text>
+    
+    <g transform="translate(835 28)">
+      <rect width="320" height="184" rx="12" fill="#ffffff" stroke="#beb4a0" stroke-width="1.2"/>
+      <text x="18" y="26" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="700" fill="#80776a">MTD1 ATOMIC TRANSACTION</text>
+      <rect x="226" y="13" width="78" height="18" rx="9" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/>
+      <text x="265" y="25.5" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" font-weight="700" fill="#146b50">Ed25519 OK</text>
+      <line x1="16" y1="38" x2="304" y2="38" stroke="#d6cebe" stroke-width="1"/>
+      <rect x="18" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="31" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="50" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="63" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="82" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="95" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="114" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="127" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="146" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="159" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="178" y="48" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="191" cy="57" r="2.6" fill="#16795a"/>
+      <rect x="18" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="31" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="50" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="63" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="82" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="95" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="114" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="127" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="146" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="159" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="178" y="72" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="191" cy="81" r="2.6" fill="#16795a"/>
+      <rect x="18" y="96" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="31" cy="105" r="2.6" fill="#16795a"/>
+      <rect x="50" y="96" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="63" cy="105" r="2.6" fill="#16795a"/>
+      <rect x="82" y="96" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="95" cy="105" r="2.6" fill="#16795a"/>
+      <rect x="114" y="96" width="26" height="18" rx="4" fill="#e6f6f0" stroke="#a6dac7" stroke-width="1"/><circle cx="127" cy="105" r="2.6" fill="#16795a"/>
+      <rect x="146" y="96" width="26" height="18" rx="4" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/><circle cx="159" cy="105" r="2.6" fill="#a83415"/>
+      <rect x="178" y="96" width="26" height="18" rx="4" fill="#faebe3" stroke="#e4b4a3" stroke-width="1"/><circle cx="191" cy="105" r="2.6" fill="#a83415"/>
+
+      <!-- Right Shield Icon -->
+      <g transform="translate(226 48)">
+        <rect width="78" height="66" rx="8" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+        <path d="M 39 10 L 58 17 L 58 33 C 58 45 49 52 39 56 C 29 52 20 45 20 33 L 20 17 Z" fill="#faebe3" stroke="#a83415" stroke-width="1.6"/>
+        <path d="M 31 33 L 36.5 38.5 L 47.5 27" fill="none" stroke="#16795a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+
+      <!-- Bottom status bar -->
+      <rect x="16" y="128" width="288" height="42" rx="8" fill="#f3eee3" stroke="#d6cebe" stroke-width="1"/>
+      <text x="28" y="145" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="10" font-weight="600" fill="#1e1d1a">READBACK SHA-256 (32 MiB)</text>
+      <text x="28" y="161" font-family="'JetBrains Mono', 'SFMono-Regular', 'Noto Sans Mono', 'DejaVu Sans Mono', Consolas, monospace" font-size="9.5" fill="#146b50">backup → erase → program → verify ✓</text>
+    </g>
+    
+  </g>
+  <rect x="0.75" y="0.75" width="1198.5" height="238.5" rx="16" fill="none" stroke="#d6cebe" stroke-width="1.5"/>
+</svg>

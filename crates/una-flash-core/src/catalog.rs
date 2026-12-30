@@ -6,12 +6,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use url::Url;
 
-pub const DEFAULT_CATALOG_ORIGIN: &str = "https://releases.unahash.com";
+pub const DEFAULT_CATALOG_ORIGIN: &str = "https://hub.unahash.com";
+pub const OCI_CATALOG_INDEX_REPO: &str = "una/catalog/index";
+pub const OCI_CATALOG_INDEX_TAG: &str = "latest";
 pub const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_FIRMWARE_BYTES: u64 = 96 * 1024 * 1024;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,6 +22,33 @@ const CATALOG_PATH: &str = "/releases/catalog-v2.json";
 const CATALOG_V1_PATH: &str = "/releases/catalog-v1.json";
 pub const UNA_AXE_CATALOG_PATH: &str = "/releases/una-axe.json";
 const UNAFLASH_PATH: &str = "/unaflash.json";
+
+const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
+const OCI_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Deserialize)]
+struct OciIndexManifest {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(default)]
+    layers: Vec<OciLayer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OciLayer {
+    digest: String,
+    size: u64,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+type ManifestCacheMap = BTreeMap<String, (Instant, OciIndexManifest)>;
+
+fn oci_manifest_cache() -> &'static Mutex<ManifestCacheMap> {
+    static CACHE: OnceLock<Mutex<ManifestCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogV1Model {
@@ -608,10 +637,25 @@ fn validate_origin(origin: &str) -> Result<(Url, bool)> {
     );
     let host = url.host_str().context("Catalog origin is missing host")?;
     ensure!(
-        matches!(host, "releases.unahash.com" | "hub.unahash.com"),
+        matches!(host, "hub.unahash.com" | "unahash.com"),
         "Unsupported catalog host: {host}"
     );
     Ok((url, false))
+}
+
+fn use_oci_index(base: &Url) -> Option<Url> {
+    let strip_to_root = |u: &Url| -> Option<Url> {
+        let mut root = u.clone();
+        root.set_path("/");
+        Some(root)
+    };
+    if base.host_str() == Some("hub.unahash.com") {
+        return strip_to_root(base);
+    }
+    if is_loopback_http(base) && base.path().trim_end_matches('/') == "/oci" {
+        return strip_to_root(base);
+    }
+    None
 }
 
 pub fn validate_download_url(
@@ -653,9 +697,21 @@ pub fn validate_download_url(
 }
 
 fn fetch_bounded(url: &Url, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+    fetch_bounded_with_accept(url, limit, timeout, None)
+}
+
+fn fetch_bounded_with_accept(
+    url: &Url,
+    limit: u64,
+    timeout: Duration,
+    accept: Option<&str>,
+) -> Result<Vec<u8>> {
     let agent = http_agent(timeout);
-    let response = agent
-        .get(url.as_str())
+    let mut req = agent.get(url.as_str());
+    if let Some(accept_header) = accept {
+        req = req.header("Accept", accept_header);
+    }
+    let response = req
         .call()
         .map_err(|e| anyhow!("HTTP request to {url} failed: {e}"))?;
     let status = response.status().as_u16();
@@ -685,6 +741,138 @@ fn fetch_bounded(url: &Url, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
         "Response body from {url} exceeded {limit} bytes"
     );
     Ok(body)
+}
+
+fn invalidate_oci_manifest_cache(cache_key: &str) {
+    if let Ok(mut guard) = oci_manifest_cache().lock() {
+        guard.remove(cache_key);
+    }
+}
+
+fn fetch_oci_manifest(oci_base: &Url) -> Result<OciIndexManifest> {
+    let cache_key = oci_base.as_str().to_owned();
+    if let Ok(guard) = oci_manifest_cache().lock() {
+        if let Some((fetched_at, manifest)) = guard.get(&cache_key) {
+            if fetched_at.elapsed() < OCI_MANIFEST_CACHE_TTL {
+                return Ok(manifest.clone());
+            }
+        }
+    }
+    let manifest_url = oci_base
+        .join(&format!(
+            "/v2/{OCI_CATALOG_INDEX_REPO}/manifests/{OCI_CATALOG_INDEX_TAG}"
+        ))
+        .context("Failed building OCI catalog index manifest URL")?;
+    let bytes = fetch_bounded_with_accept(
+        &manifest_url,
+        MAX_CATALOG_BYTES,
+        Duration::from_secs(30),
+        Some(OCI_MANIFEST_MEDIA_TYPE),
+    )?;
+    let manifest: OciIndexManifest =
+        serde_json::from_slice(&bytes).context("Failed parsing OCI catalog index manifest")?;
+    ensure!(
+        manifest.schema_version == 2,
+        "Unsupported OCI catalog manifest schemaVersion {} (expected 2)",
+        manifest.schema_version
+    );
+    if let Ok(mut guard) = oci_manifest_cache().lock() {
+        guard.retain(|_, (t, _)| t.elapsed() < OCI_MANIFEST_CACHE_TTL);
+        guard.insert(cache_key, (Instant::now(), manifest.clone()));
+    }
+    Ok(manifest)
+}
+
+fn find_oci_layer<'a>(
+    manifest: &'a OciIndexManifest,
+    oci_title: &str,
+) -> Result<(&'a OciLayer, &'a str)> {
+    let matches: Vec<&OciLayer> = manifest
+        .layers
+        .iter()
+        .filter(|layer| {
+            layer
+                .annotations
+                .get(OCI_TITLE_ANNOTATION)
+                .map(String::as_str)
+                == Some(oci_title)
+        })
+        .collect();
+    ensure!(
+        matches.len() == 1,
+        "Expected unique OCI layer '{oci_title}' in {OCI_CATALOG_INDEX_REPO}:{OCI_CATALOG_INDEX_TAG}, found {}",
+        matches.len()
+    );
+    let layer = matches[0];
+    let expected_hex = layer
+        .digest
+        .strip_prefix("sha256:")
+        .filter(|d| is_lowercase_sha256(d))
+        .ok_or_else(|| {
+            anyhow!(
+                "Invalid OCI layer digest for '{oci_title}': {}",
+                layer.digest
+            )
+        })?;
+    ensure!(
+        layer.size > 0 && layer.size <= MAX_CATALOG_BYTES,
+        "Invalid OCI layer size for '{oci_title}': {}",
+        layer.size
+    );
+    Ok((layer, expected_hex))
+}
+
+fn fetch_catalog_envelope(
+    origin: &str,
+    http_path: &str,
+    oci_title: &str,
+) -> Result<(Vec<u8>, bool)> {
+    let (base, allow_loopback) = validate_origin(origin)?;
+    if let Some(oci_base) = use_oci_index(&base) {
+        let cache_key = oci_base.as_str().to_owned();
+        let manifest = fetch_oci_manifest(&oci_base)?;
+        let (layer, expected_hex) = match find_oci_layer(&manifest, oci_title) {
+            Ok(found) => found,
+            Err(err) => {
+                invalidate_oci_manifest_cache(&cache_key);
+                return Err(err);
+            }
+        };
+        let blob_url = oci_base
+            .join(&format!(
+                "/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{}",
+                layer.digest
+            ))
+            .with_context(|| format!("Failed building OCI blob URL for {oci_title}"))?;
+        let bytes = match fetch_bounded(&blob_url, MAX_CATALOG_BYTES, Duration::from_secs(30)) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                invalidate_oci_manifest_cache(&cache_key);
+                return Err(err);
+            }
+        };
+        if bytes.len() as u64 != layer.size {
+            invalidate_oci_manifest_cache(&cache_key);
+            anyhow::bail!(
+                "OCI catalog blob size mismatch for '{oci_title}': expected {}, got {}",
+                layer.size,
+                bytes.len()
+            );
+        }
+        let actual_hex = hex::encode(Sha256::digest(&bytes));
+        if actual_hex != expected_hex {
+            invalidate_oci_manifest_cache(&cache_key);
+            anyhow::bail!(
+                "OCI catalog blob SHA-256 mismatch for '{oci_title}': expected {expected_hex}, got {actual_hex}"
+            );
+        }
+        return Ok((bytes, allow_loopback));
+    }
+    let url = base
+        .join(http_path)
+        .with_context(|| format!("Failed building {oci_title} URL"))?;
+    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    Ok((bytes, allow_loopback))
 }
 
 fn validate_catalog(catalog: &CatalogV2, allow_loopback: bool) -> Result<()> {
@@ -841,11 +1029,8 @@ pub fn fetch_esp32_catalog_with_key(
     origin: &str,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<Esp32Catalog> {
-    let (base, allow_loopback) = validate_origin(origin)?;
-    let url = base
-        .join(UNA_AXE_CATALOG_PATH)
-        .context("Failed building una-axe catalog URL")?;
-    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    let (bytes, allow_loopback) =
+        fetch_catalog_envelope(origin, UNA_AXE_CATALOG_PATH, "una-axe.json")?;
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("una-axe.json failed Ed25519 signature verification")?;
@@ -878,11 +1063,8 @@ pub fn fetch_manual_nand_catalog_with_key(
     origin: &str,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<CatalogV1> {
-    let (base, allow_loopback) = validate_origin(origin)?;
-    let url = base
-        .join(CATALOG_V1_PATH)
-        .context("Failed building catalog-v1 URL")?;
-    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    let (bytes, allow_loopback) =
+        fetch_catalog_envelope(origin, CATALOG_V1_PATH, "catalog-v1.json")?;
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("catalog-v1.json failed Ed25519 signature verification")?;
@@ -915,11 +1097,7 @@ pub fn fetch_catalog_with_key(
     origin: &str,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<CatalogV2> {
-    let (base, allow_loopback) = validate_origin(origin)?;
-    let url = base
-        .join(CATALOG_PATH)
-        .context("Failed building catalog URL")?;
-    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    let (bytes, allow_loopback) = fetch_catalog_envelope(origin, CATALOG_PATH, "catalog-v2.json")?;
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("catalog-v2.json failed Ed25519 signature verification")?;
@@ -938,11 +1116,7 @@ pub fn fetch_flash_releases_with_key(
     origin: &str,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<FlashReleases> {
-    let (base, allow_loopback) = validate_origin(origin)?;
-    let url = base
-        .join(UNAFLASH_PATH)
-        .context("Failed building unaflash.json URL")?;
-    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    let (bytes, allow_loopback) = fetch_catalog_envelope(origin, UNAFLASH_PATH, "unaflash.json")?;
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("unaflash.json failed Ed25519 signature verification")?;
@@ -1396,12 +1570,27 @@ mod tests {
             );
         }
 
-        // Catalog origin must strictly allow only releases.unahash.com and hub.unahash.com.
-        assert!(validate_origin("https://releases.unahash.com").is_ok());
+        // Catalog origin must strictly allow only hub.unahash.com and unahash.com.
         assert!(validate_origin("https://hub.unahash.com").is_ok());
-        assert!(validate_origin("https://unahash.com").is_err());
+        assert!(validate_origin("https://unahash.com").is_ok());
+        assert!(validate_origin("https://releases.unahash.com").is_err());
         assert!(validate_origin("https://evil.unahash.com").is_err());
         assert!(validate_origin("https://evil.example").is_err());
+        // hub.unahash.com and loopback /oci route through OCI catalog index.
+        let hub_url = validate_origin("https://hub.unahash.com").unwrap().0;
+        assert_eq!(
+            use_oci_index(&hub_url).as_ref().map(Url::as_str),
+            Some("https://hub.unahash.com/")
+        );
+        let oci_loop = validate_origin("http://127.0.0.1:8080/oci").unwrap().0;
+        assert_eq!(
+            use_oci_index(&oci_loop).as_ref().map(Url::as_str),
+            Some("http://127.0.0.1:8080/")
+        );
+        let direct_loop = validate_origin("http://127.0.0.1:8080").unwrap().0;
+        assert!(use_oci_index(&direct_loop).is_none());
+        let web_origin = validate_origin("https://unahash.com").unwrap().0;
+        assert!(use_oci_index(&web_origin).is_none());
     }
 
     #[test]
@@ -1983,6 +2172,298 @@ mod tests {
         assert_eq!(out2.path, out1.path);
         assert_eq!(out2.sha256, app_sha);
 
+        handle.join().unwrap();
+    }
+
+    type MockResponse = (String, u16, Vec<u8>, Option<String>, Option<String>);
+
+    fn spawn_mock_server_with_accept(
+        responses: Vec<MockResponse>,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            for (expected_path, status, body, location, expected_accept) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut accept_header = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("accept") {
+                            accept_header = Some(val.trim().to_owned());
+                        }
+                    }
+                }
+                assert!(
+                    request_line.contains(&format!("GET {expected_path} ")),
+                    "unexpected request line: {request_line}"
+                );
+                if let Some(expected) = expected_accept {
+                    assert_eq!(
+                        accept_header.as_deref(),
+                        Some(expected.as_str()),
+                        "unexpected Accept header for {expected_path}"
+                    );
+                }
+                let reason = match status {
+                    200 => "OK",
+                    302 => "Found",
+                    _ => "Error",
+                };
+                let mut headers = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                if let Some(loc) = location {
+                    headers.push_str(&format!("Location: {loc}\r\n"));
+                }
+                headers.push_str("\r\n");
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    fn build_oci_manifest_bytes(entries: &[(&str, &str, u64)]) -> Vec<u8> {
+        let layers: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(title, digest, size)| {
+                serde_json::json!({
+                    "mediaType": "application/vnd.unahash.catalog.v1+json",
+                    "digest": digest,
+                    "size": size,
+                    "annotations": {
+                        OCI_TITLE_ANNOTATION: title,
+                    }
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+            "layers": layers,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn mock_http_oci_index_fetches_all_four_signed_catalogs_with_manifest_cache() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let sha = "a".repeat(64);
+        let axe_sample = serde_json::json!({
+            "schemaVersion": 1,
+            "models": [{ "id": "nerdqaxe-pp", "name": "NerdQAxe++" }],
+            "releases": [{
+                "id": "una-axe-1.0.0",
+                "version": "1.0.0",
+                "channel": "stable",
+                "kind": "esp32-s3",
+                "chip": "esp32s3",
+                "boards": ["nerdqaxe-pp"],
+                "ociRef": "hub.unahash.com/una/firmwares/una-axe:1.0.0",
+                "app": {
+                    "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{sha}"),
+                    "sha256": sha,
+                    "size": 1024
+                },
+                "merged": {
+                    "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{sha}"),
+                    "sha256": sha,
+                    "size": 2048
+                }
+            }]
+        })
+        .to_string();
+
+        let env_v1 = sign_test_envelope(LIVE_CATALOG_V1_SAMPLE, &signing_key);
+        let env_v2 = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
+        let env_axe = sign_test_envelope(&axe_sample, &signing_key);
+        let env_flash = sign_test_envelope(LIVE_UNAFLASH_SAMPLE, &signing_key);
+
+        let dig_v1 = format!("sha256:{}", hex::encode(Sha256::digest(&env_v1)));
+        let dig_v2 = format!("sha256:{}", hex::encode(Sha256::digest(&env_v2)));
+        let dig_axe = format!("sha256:{}", hex::encode(Sha256::digest(&env_axe)));
+        let dig_flash = format!("sha256:{}", hex::encode(Sha256::digest(&env_flash)));
+
+        let manifest_bytes = build_oci_manifest_bytes(&[
+            ("catalog-v1.json", &dig_v1, env_v1.len() as u64),
+            ("catalog-v2.json", &dig_v2, env_v2.len() as u64),
+            ("una-axe.json", &dig_axe, env_axe.len() as u64),
+            ("unaflash.json", &dig_flash, env_flash.len() as u64),
+        ]);
+
+        let manifest_path =
+            format!("/v2/{OCI_CATALOG_INDEX_REPO}/manifests/{OCI_CATALOG_INDEX_TAG}");
+        let (base, hits, handle) = spawn_mock_server_with_accept(vec![
+            (
+                manifest_path,
+                200,
+                manifest_bytes,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_v1}"),
+                200,
+                env_v1,
+                None,
+                None,
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_v2}"),
+                200,
+                env_v2,
+                None,
+                None,
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_axe}"),
+                200,
+                env_axe,
+                None,
+                None,
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_flash}"),
+                200,
+                env_flash,
+                None,
+                None,
+            ),
+        ]);
+        let origin = format!("{base}/oci");
+
+        let v1 = fetch_manual_nand_catalog_with_key(&origin, &verifying_key).unwrap();
+        let v2 = fetch_catalog_with_key(&origin, &verifying_key).unwrap();
+        let axe = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
+        let flash = fetch_flash_releases_with_key(&origin, &verifying_key).unwrap();
+
+        assert_eq!(v1.releases.len(), 3);
+        assert_eq!(v2.firmwares.len(), 1);
+        assert_eq!(axe.releases.len(), 1);
+        assert_eq!(flash.len(), 2);
+        // 1 cached manifest GET + 4 blob GETs = 5 total HTTP requests.
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        invalidate_oci_manifest_cache(&format!("{base}/"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mock_http_oci_index_rejects_tampered_blob_missing_layer_duplicate_and_bad_sig() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+
+        let good_env = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
+        let good_dig = format!("sha256:{}", hex::encode(Sha256::digest(&good_env)));
+        let good_len = good_env.len() as u64;
+
+        let tampered_env = String::from_utf8(good_env.clone())
+            .unwrap()
+            .replace("Antminer Z15e", "Antminer X999")
+            .into_bytes();
+        let tampered_dig = format!("sha256:{}", hex::encode(Sha256::digest(&tampered_env)));
+        let tampered_len = tampered_env.len() as u64;
+
+        let manifest_path =
+            format!("/v2/{OCI_CATALOG_INDEX_REPO}/manifests/{OCI_CATALOG_INDEX_TAG}");
+        let m_tampered_blob = build_oci_manifest_bytes(&[("catalog-v2.json", &good_dig, good_len)]);
+        let m_missing = build_oci_manifest_bytes(&[("other.json", &good_dig, good_len)]);
+        let m_duplicate = build_oci_manifest_bytes(&[
+            ("catalog-v2.json", &good_dig, good_len),
+            ("catalog-v2.json", &good_dig, good_len),
+        ]);
+        let m_bad_sig =
+            build_oci_manifest_bytes(&[("catalog-v2.json", &tampered_dig, tampered_len)]);
+
+        let (base, _, handle) = spawn_mock_server_with_accept(vec![
+            // 1. Blob bytes do not match manifest digest (same length) -> error + cache invalidated.
+            (
+                manifest_path.clone(),
+                200,
+                m_tampered_blob,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{good_dig}"),
+                200,
+                tampered_env.clone(),
+                None,
+                None,
+            ),
+            // 2. Missing requested layer title -> error + cache invalidated.
+            (
+                manifest_path.clone(),
+                200,
+                m_missing,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            // 3. Duplicate layer title -> error + cache invalidated.
+            (
+                manifest_path.clone(),
+                200,
+                m_duplicate,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            // 4. Digest matches tampered blob, but Ed25519 signature fails -> fail closed.
+            (
+                manifest_path,
+                200,
+                m_bad_sig,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{tampered_dig}"),
+                200,
+                tampered_env,
+                None,
+                None,
+            ),
+        ]);
+        let origin = format!("{base}/oci");
+
+        let err_digest = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        assert!(
+            err_digest.to_string().contains("SHA-256 mismatch")
+                || err_digest.to_string().contains("size mismatch"),
+            "unexpected digest error: {err_digest}"
+        );
+
+        let err_missing = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        assert!(
+            err_missing.to_string().contains("found 0"),
+            "unexpected missing layer error: {err_missing}"
+        );
+
+        let err_dup = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        assert!(
+            err_dup.to_string().contains("found 2"),
+            "unexpected duplicate layer error: {err_dup}"
+        );
+
+        let err_sig = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        assert!(
+            err_sig.to_string().contains("Ed25519 signature"),
+            "unexpected signature error: {err_sig}"
+        );
+
+        invalidate_oci_manifest_cache(&format!("{base}/"));
         handle.join().unwrap();
     }
 

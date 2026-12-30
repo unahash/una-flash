@@ -86,10 +86,10 @@ UNA Flash is a GUI-only installer that flashes verified [UNA OS](https://github.
 
 UNA Flash pins the official UNA release catalog Ed25519 public key (`RELEASE_CATALOG_PUBLIC_KEY_PEM`) inside `una-flash-core`:
 
-- Allowed catalog origins: `https://releases.unahash.com` and `https://hub.unahash.com` (plus `http://127.0.0.1` for local mock testing).
-- Allowed artifact download hosts: `https://updates.unahash.com` and `https://hub.unahash.com` (and `https://unahash.com` for UNA Flash self-updates).
+- Allowed catalog origins: `https://hub.unahash.com` and `https://unahash.com` (plus `http://127.0.0.1` for local mock testing).
+- Allowed artifact download host: `https://hub.unahash.com` (OCI blob paths `/v2/<repo>/blobs/sha256:<digest>`).
 - HTTP redirects are disabled (`max_redirects(0)`), and response sizes are strictly bounded (catalogs <= 2 MiB, firmware archives <= 96 MiB).
-- `catalog-v1.json`, `catalog-v2.json`, `/releases/una-axe.json`, and `unaflash.json` must be delivered in an Ed25519-signed JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
+- `catalog-v1.json`, `catalog-v2.json`, `una-axe.json`, and `unaflash.json` are fetched directly from the OCI catalog index (`https://hub.unahash.com/v2/una/catalog/index/manifests/latest`) and verified by OCI layer size, SHA-256 digest, and Ed25519 JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
 
 ### Local Manual-NAND ZIP Verification
 
@@ -175,4 +175,4 @@ Licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LI
 | [`unahash/una-libs`](https://github.com/unahash/una-libs) | Shared Rust Contracts, SV2 Wire (`ext 0x5343`), Equihash, Stratum & MTD | `MPL-2.0` |
 | [`unahash/una-axe`](https://github.com/unahash/una-axe) | Bitaxe / NerdQAxe++ ESP32-S3 Firmware | `GPL-3.0-or-later` |
 
-[Website](https://unahash.com) · [Documentation](https://docs.unahash.com) · [Releases](https://releases.unahash.com) · [OCI Hub](https://hub.unahash.com)
+[Website](https://unahash.com) · [Documentation](https://docs.unahash.com) · [Releases](https://unahash.com/releases/) · [OCI Hub](https://hub.unahash.com)

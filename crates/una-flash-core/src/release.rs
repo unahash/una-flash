@@ -1473,6 +1473,8 @@ mod tests {
             SdPrepareOptions::default(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("Unsupported signed manifest model"));
+        assert!(err
+            .to_string()
+            .contains("Unsupported signed manifest model"));
     }
 }

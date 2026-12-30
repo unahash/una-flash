@@ -33,7 +33,7 @@ impl Flasher {
                         ui.set_width(ui.available_width());
                         match self.source_mode {
                             SourceMode::Catalog => self.catalog_section(ui, ctx),
-                            SourceMode::Local => self.local_firmware_section(ui),
+                            SourceMode::Local => self.local_firmware_section(ui, ctx),
                         }
                     });
             });
@@ -43,7 +43,7 @@ impl Flasher {
                 ui.add_space(10.0);
                 match self.source_mode {
                     SourceMode::Catalog => self.catalog_section(ui, ctx),
-                    SourceMode::Local => self.local_firmware_section(ui),
+                    SourceMode::Local => self.local_firmware_section(ui, ctx),
                 }
             });
         }
@@ -141,9 +141,11 @@ impl Flasher {
         }
     }
 
-    fn local_firmware_section(&mut self, ui: &mut egui::Ui) {
+    fn local_firmware_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = strings(self.lang);
         let inner_w = ui.available_width();
+        self.model_selector_combo(ui, ctx, inner_w);
+        ui.add_space(10.0);
         self.document_row_width(ui, FileSlot::Firmware, inner_w);
         ui.add_space(8.0);
         ui.horizontal(|ui| {

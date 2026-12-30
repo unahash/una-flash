@@ -2,17 +2,23 @@ use crate::app::{CatalogState, Flasher};
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
 use crate::i18n::strings;
-use crate::model::{self, ChannelFilter, FileSlot, SourceMode};
+use crate::model::{self, FileSlot, SourceMode};
 use crate::theme;
 use eframe::egui;
-use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
-use una_flash_core::catalog::{CatalogModel, CatalogV1, ManualNandRelease};
+use una_flash_core::catalog::{CatalogV1, ManualNandRelease};
 
 impl Flasher {
     pub(super) fn catalog_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = strings(self.lang);
+
+        // Always render the unified Model dropdown + channel filter row so users can switch
+        // to Bitaxe / NerdQAxe++ even while Antminer catalog is loading or offline.
+        self.model_filter_row(ui, ctx);
+        ui.add_space(8.0);
+
         let (catalog_v1, catalog_v2) = match &self.catalog_state {
             CatalogState::Loading => {
                 theme::surface_frame().show(ui, |ui| {
@@ -64,100 +70,6 @@ impl Flasher {
             }
             CatalogState::Ready { v1, v2 } => (v1.clone(), v2.clone()),
         };
-
-        let mut sorted_models: Vec<CatalogModel> = Vec::new();
-        for m in &catalog_v1.models {
-            if !sorted_models
-                .iter()
-                .any(|x| x.id.eq_ignore_ascii_case(&m.id))
-            {
-                sorted_models.push(CatalogModel {
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    family_id: "z15".into(),
-                });
-            }
-        }
-        for m in &catalog_v2.models {
-            if !sorted_models
-                .iter()
-                .any(|x| x.id.eq_ignore_ascii_case(&m.id))
-            {
-                sorted_models.push(m.clone());
-            }
-        }
-        sorted_models.sort_by(|a, b| {
-            let rank = |m: &CatalogModel| match m.id.as_str() {
-                "z15e" => 0,
-                "z15" => 1,
-                "z15j" => 2,
-                "z15-pro" | "z15k" => 3,
-                _ => 4,
-            };
-            rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
-        });
-
-        let selected_label = sorted_models
-            .iter()
-            .find(|m| m.id == self.selected_model)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| self.selected_model.clone());
-
-        // Single compact filter row: Model dropdown + All | Stable | RC pills
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let combo_w = (ui.available_width() - 180.0).clamp(130.0, 220.0);
-            egui::ComboBox::from_id_salt("una_model_select")
-                .selected_text(selected_label)
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for model in &sorted_models {
-                        ui.selectable_value(
-                            &mut self.selected_model,
-                            model.id.clone(),
-                            &model.name,
-                        );
-                    }
-                });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (ch, label) in [
-                    (ChannelFilter::Rc, s.filter_rc),
-                    (ChannelFilter::Stable, s.filter_stable),
-                    (ChannelFilter::All, s.filter_all),
-                ] {
-                    let active = self.channel_filter == ch;
-                    let (bg, fg, stroke) = if active {
-                        (
-                            theme::ORANGE_TINT,
-                            theme::ORANGE,
-                            Stroke::new(1.0_f32, theme::ORANGE_BORDER),
-                        )
-                    } else {
-                        (
-                            theme::BG_SURFACE,
-                            theme::TEXT_SECONDARY,
-                            Stroke::new(1.0_f32, theme::BORDER_SUB),
-                        )
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).color(fg).size(11.5))
-                                .fill(bg)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(255))
-                                .min_size(Vec2::new(0.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        self.channel_filter = ch;
-                    }
-                }
-            });
-        });
-
-        ui.add_space(8.0);
 
         if let Some(err) = &self.download_error {
             theme::banner_frame(theme::CRIMSON_TINT, theme::CRIMSON_BORDER).show(ui, |ui| {

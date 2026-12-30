@@ -20,10 +20,11 @@
   <a href="android/README.md">Android APK</a>
 </p>
 
-UNA Flash flashes verified [UNA OS](https://github.com/unahash/una-os) `manual-nand` releases onto Antminer Z15 / Z15e / Z15j controllers over authenticated SSH, and prepares bootable FAT32 recovery SD cards.
+UNA Flash is a GUI-only installer that flashes verified [UNA OS](https://github.com/unahash/una-os) `manual-nand` releases onto Antminer Z15 / Z15e / Z15j controllers over authenticated SSH (plus bootable FAT32 recovery SD cards) and verified [UNA Axe](https://github.com/unahash/una-axe) firmware onto ESP32-S3 Bitaxe / NerdQAxe++ miners over COM / USB-C serial or Wi-Fi HTTP OTA.
 
-- Pure-Rust embedded SSH client (`russh` + `ring`, no OpenSSL dependency).
-- Strict Ed25519 cryptographic signature verification for release catalogs and manual-NAND archives.
+- Pure-Rust embedded SSH client (`russh` + `ring`, no OpenSSL dependency) for Antminer Z15 series.
+- Built-in ESP32-S3 flashing via COM / USB-C serial (Full Merged `0x0` or 3-part Preserve NVS) and Wi-Fi HTTP OTA for Bitaxe / NerdQAxe++.
+- Strict Ed25519 cryptographic signature verification for release catalogs (`catalog-v1.json`, `catalog-v2.json`, `una-axe.json`, `unaflash.json`) and manual-NAND archives.
 - Atomic controller-side NAND transactions with live `mtd1` backup, full readback SHA-256 verification, and automatic rollback on write failure.
 - Safe FAT32 SD card preparation with removable-volume detection, symlink rejection, and non-empty directory protection.
 
@@ -39,7 +40,7 @@ UNA Flash flashes verified [UNA OS](https://github.com/unahash/una-os) `manual-n
   </picture>
 </p>
 
-## Supported Hardware & Controller Modes
+## Supported Hardware & Modes
 
 <table>
   <tr>
@@ -47,12 +48,18 @@ UNA Flash flashes verified [UNA OS](https://github.com/unahash/una-os) `manual-n
       <img alt="Antminer Z15e 3-Hashboard Hardware Illustration" src="docs/assets/z15e-hardware.webp" width="320" />
     </td>
     <td width="62%" valign="middle">
-      <strong>Antminer Z15 / Z15e / Z15j Series</strong>
+      <strong>Antminer Z15 / Z15e / Z15j Series (SSH / SD)</strong>
       <p>UNA Flash supports in-place SSH installation over stock Bitmain firmware, direct updates on existing UNA OS controllers via embedded <code>una-mtd-helper</code>, and offline FAT32 recovery SD card preparation.</p>
       <ul>
         <li><strong>Live backup:</strong> snapshots active <code>mtd1</code> to RAM before touching flash.</li>
         <li><strong>Full readback:</strong> verifies the entire 32 MiB partition SHA-256 after programming.</li>
         <li><strong>Auto-rollback:</strong> restores the original NAND image automatically on any write error.</li>
+      </ul>
+      <strong>UNA Axe — Bitaxe / NerdQAxe++ (ESP32-S3: COM / USB-C &amp; Wi-Fi OTA)</strong>
+      <p>Selecting any Bitaxe, NerdQAxe++, or Gamma Hex model in the unified Model dropdown automatically switches UNA Flash to the Ed25519-signed <code>/releases/una-axe.json</code> catalog and ESP32-S3 flashing controls.</p>
+      <ul>
+        <li><strong>COM / USB-C Serial (default on desktop):</strong> flash a <em>Full Merged (0x0)</em> factory image or <em>3-part Preserve NVS</em> (bootloader <code>0x0</code>, partition table <code>0x8000</code>, app <code>0x20000</code>) to keep Wi-Fi and miner settings.</li>
+        <li><strong>Wi-Fi HTTP OTA:</strong> check device info and upload verified app <code>.bin</code> images over HTTP on both desktop and Android.</li>
       </ul>
     </td>
   </tr>
@@ -68,11 +75,10 @@ UNA Flash flashes verified [UNA OS](https://github.com/unahash/una-os) `manual-n
 
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/una-flash-core` | Shared Ed25519 catalog & release verification, SSH transport, NAND transaction orchestration, and SD card preparation. |
-| `crates/flash-cli` | Scriptable command-line interface emitting JSON on `stdout` and progress/errors on `stderr`. |
+| `crates/una-flash-core` | Shared Ed25519 catalog & release verification, SSH transport, ESP32-S3 serial/OTA flashing, NAND transaction orchestration, and SD card preparation. |
 | `crates/una-flash-ui` | Cross-platform desktop (Linux, macOS, Windows) and Android GUI built with `eframe`/`egui`. |
 | `crates/una-mtd-helper` | Standalone ARMv7 Linux MTD utility for safe `mtd1` erase/program/readback/rollback when flashing from clean UNA OS runtimes without BusyBox `mtd-utils`. |
-| `crates/xtask` | Desktop distribution packaging (`.tar.gz`, `.deb`, `.zip`, macOS `.app`) and dependency license notice aggregation. |
+| `crates/xtask` | Desktop distribution packaging (`.tar.gz`, `.deb`, `.zip`, macOS `.app`), dependency license notice aggregation, and internal `verify-public-release` helper. |
 
 ## Cryptographic Verification & Security Model
 
@@ -83,11 +89,11 @@ UNA Flash pins the official UNA release catalog Ed25519 public key (`RELEASE_CAT
 - Allowed catalog origins: `https://releases.unahash.com` and `https://hub.unahash.com` (plus `http://127.0.0.1` for local mock testing).
 - Allowed artifact download hosts: `https://updates.unahash.com` and `https://hub.unahash.com` (and `https://unahash.com` for UNA Flash self-updates).
 - HTTP redirects are disabled (`max_redirects(0)`), and response sizes are strictly bounded (catalogs <= 2 MiB, firmware archives <= 96 MiB).
-- `catalog-v1.json`, `catalog-v2.json`, and `unaflash.json` must be delivered in an Ed25519-signed JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
+- `catalog-v1.json`, `catalog-v2.json`, `/releases/una-axe.json`, and `unaflash.json` must be delivered in an Ed25519-signed JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
 
 ### Local Manual-NAND ZIP Verification
 
-When opening a local manual-NAND archive (`flash-cli check/install/prepare-sd/verify-public-release` or the GUI Local ZIP tab), UNA Flash verifies:
+When opening a local manual-NAND archive in the GUI Local ZIP tab (or via the internal `cargo run -p xtask -- verify-public-release` helper), UNA Flash verifies:
 
 1. Full archive SHA-256 against the user-supplied expected digest.
 2. Absence of path traversal or disallowed entries.
@@ -95,46 +101,31 @@ When opening a local manual-NAND archive (`flash-cli check/install/prepare-sd/ve
 4. **Ed25519 signed manifest (`manifest.json` + `manifest.sig`)**: required by default. Verifies the detached Ed25519 signature over `manifest.json` and checks full SHA-256 digests of `bin/uramdisk.image.gz`, `uramdisk.image.gz`, `bin/uImage`, `devicetree.dtb`, `uEnv.txt`, and `BOOT.bin` (if present).
 
 > [!IMPORTANT]
-> To flash or prepare an unsigned local test archive that you built yourself, you must explicitly opt in with `--allow-unsigned-local` (CLI) or the explicit warning checkbox in the GUI Local ZIP tab.
+> To flash or prepare an unsigned local test archive that you built yourself, you must explicitly opt in via the explicit warning checkbox in the GUI Local ZIP tab (or `--allow-unsigned-local` with `xtask verify-public-release`).
 
 ### SD Card Preparation Safeguards
 
-`prepare-sd` and the GUI SD picker enforce:
+The GUI SD picker enforces:
 
 - No fallback to `$HOME` or current working directory when no removable volume is detected.
 - OS-native removable drive filtering (Linux `/proc/mounts` + `/sys/block/*/removable`, Windows `GetDriveTypeW(DRIVE_REMOVABLE)`, macOS `diskutil`).
 - Rejection of symlinks on target directory, `bin/`, and extracted files.
-- Refusal to write into `/`, `$HOME`, system directories, or non-empty directories containing non-UNA files (unless explicitly confirmed via `--allow-non-empty`).
+- Refusal to write into `/`, `$HOME`, system directories, or non-empty directories containing non-UNA files (unless explicitly confirmed).
 - Automatic removal of stale `UNA-NAND-STATUS.txt` (and stale `BOOT.bin` if omitted by the new release).
 
-## Quick Start (CLI)
+## Using UNA Flash GUI
+
+1. **Antminer Z15 / Z15e / Z15j:** pick an Antminer model in **1 Firmware**, download a verified `manual-nand` ZIP from the signed catalog (or select a Local ZIP), enter SSH credentials in **2 Connect**, run **Check ASIC**, and click **Flash UNA OS**. Legacy third-party firmware config files on `/config` are backed up locally (`~/.local/state/una-flash/backups`) and verified before removal.
+2. **UNA Axe (ESP32-S3: NerdQAxe++, Bitaxe Gamma, Gamma Hex):** pick any Bitaxe / NerdQAxe++ model in **1 Firmware**. Card 2 automatically switches to **COM / USB** (default on desktop) or **Wi-Fi OTA (HTTP)**. Download a verified release from `/releases/una-axe.json` (or pick local `.bin` files in **Local .bin**), choose **Full image (0x0 — merged)** or **Keep Wi-Fi & config (3-part)**, select the COM port (or device IP), and click **Flash UNA Axe**.
+
+## Internal Release Verification Helper
 
 ```bash
-# Inspect live signed catalogs and self-update status
-flash-cli catalog --model z15e
-
-# Check for UNA Flash updates for the current platform
-flash-cli check-update
-
-# Download and SHA-256 verify a manual-NAND ZIP from catalog-v1.json
-flash-cli download --model z15e --channel stable
-
-# Prepare a FAT32 recovery SD card
-flash-cli prepare-sd \
+cargo run -p xtask -- verify-public-release \
+  --model z15e \
   --firmware /path/to/manual-NAND.zip \
-  --sha256 '<64-hex-sha256>' \
-  --dest /media/user/SDCARD
-
-# Two-step confirmed SSH installation
-args=(--host 192.0.2.7 --port 22
-      --identity-file /path/to/asic_key --known-hosts /path/to/known_hosts
-      --firmware /path/to/manual-NAND.zip --sha256 '<64-hex-sha256>')
-flash-cli check "${args[@]}"
-flash-cli install "${args[@]}" --confirm '<confirmation-from-check>'
-flash-cli status "${args[@]}"
+  --sha256 '<64-hex-sha256>'
 ```
-
-Any legacy third-party firmware configuration files on `/config` are backed up locally (default `~/.local/state/una-flash/backups`, override with `--backup-dir`) and verified before removal.
 
 ## Building from Source
 
@@ -144,7 +135,7 @@ Requires Rust `1.100.1` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml),
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --locked --release -p flash-cli -p una-flash-ui
+cargo build --locked --release -p una-flash-ui
 ```
 
 ### Embedding `una-mtd-helper` (Recommended for Release Builds)
@@ -156,9 +147,9 @@ Clean UNA OS runtimes omit BusyBox `mtd-utils`. To embed the ARMv7 `una-mtd-help
 rustup target add armv7-unknown-linux-musleabihf
 cargo build --locked --release --target armv7-unknown-linux-musleabihf -p una-mtd-helper
 
-# 2. Build flash-cli / una-flash-ui with UNA_MTD_HELPER_BIN pointing to the ARMv7 ELF
+# 2. Build una-flash-ui with UNA_MTD_HELPER_BIN pointing to the ARMv7 ELF
 export UNA_MTD_HELPER_BIN="$(pwd)/target/armv7-unknown-linux-musleabihf/release/una-mtd-helper"
-cargo build --locked --release -p flash-cli -p una-flash-ui
+cargo build --locked --release -p una-flash-ui
 ```
 
 > [!NOTE]

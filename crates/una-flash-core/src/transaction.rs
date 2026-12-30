@@ -135,7 +135,7 @@ fn wait_for_result(
             _ => std::thread::sleep(Duration::from_secs(2)),
         }
     }
-    bail!("No final result received. Leave power on and use flash-cli status. Device log: {state}/log")
+    bail!("No final result received. Leave power on and use UNA Flash Status. Device log: {state}/log")
 }
 
 pub(crate) fn operate(
@@ -282,7 +282,7 @@ pub(crate) fn operate(
         "set -eu\numask 077\n{nohup_resolve}\n\
         if [ \"$(cat /proc/sys/kernel/random/boot_id)\" != {boot} ] || [ -z \"$NOHUP\" ] || [ ! -x \"$NOHUP\" ] || [ ! -x {shell} ]; then\n\
           {cleanup}\n echo 'Controller rebooted or launcher unavailable' >&2; exit 1\nfi\n\
-        if ! mkdir {state}; then {cleanup}; echo 'Transaction already claimed; use flash-cli status' >&2; exit 1; fi\n\
+        if ! mkdir {state}; then {cleanup}; echo 'Transaction already claimed; use UNA Flash Status' >&2; exit 1; fi\n\
         printf '%s\\n' {release_hash} > {state}/release\necho starting > {state}/status\n\
         \"$NOHUP\" {shell} {work}/job.sh </dev/null >{state}/log 2>&1 &"
     );
@@ -294,7 +294,7 @@ pub(crate) fn operate(
         &[],
         120,
     )
-    .context("Use flash-cli status to check the controller before retrying")?;
+    .context("Use UNA Flash Status to check the controller before retrying")?;
     wait_for_result(ssh, &state, release_hash, &mut progress)?;
     let nand = output(ssh, &format!("cat {state}/nand"), &[], 120)?;
     ensure!(

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::path::Path;
-use una_flash_core::catalog::{channel_rank, parse_semver, Esp32Release, ManualNandRelease};
+use una_flash_core::catalog::{
+    channel_rank, parse_semver, CatalogModel, Esp32Release, ManualNandRelease,
+};
 use una_flash_core::esp32::{
     verify_esp32s3_image, AxeDeviceInfo, Esp32ImageKind, VerifiedEsp32Image, DEFAULT_AXE_HOST,
     DEFAULT_SERIAL_BAUD,
@@ -20,9 +22,10 @@ pub enum TargetFamily {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AxeFlashMethod {
-    #[default]
+    #[cfg_attr(target_os = "android", default)]
     HttpOta,
     #[cfg(not(target_os = "android"))]
+    #[cfg_attr(not(target_os = "android"), default)]
     UsbSerial,
 }
 
@@ -91,7 +94,7 @@ impl Default for AxeState {
     fn default() -> Self {
         Self {
             source_mode: SourceMode::Catalog,
-            method: AxeFlashMethod::HttpOta,
+            method: AxeFlashMethod::default(),
             usb_mode: AxeUsbMode::Merged,
             host: DEFAULT_AXE_HOST.into(),
             selected_port: String::new(),
@@ -212,6 +215,113 @@ impl AxeState {
         self.error = false;
         self.status.clear();
     }
+}
+
+pub fn is_axe_model(model_id: &str, models: &[CatalogModel]) -> bool {
+    if models.iter().any(|m| {
+        m.id.eq_ignore_ascii_case(model_id)
+            && (m.family_id.eq_ignore_ascii_case("bitaxe")
+                || m.family_id.eq_ignore_ascii_case("una-axe"))
+    }) {
+        return true;
+    }
+    let id = model_id.to_ascii_lowercase();
+    matches!(id.as_str(), "nerdqaxe-pp" | "bitaxe-gamma" | "max")
+        || [
+            "nerdqaxe",
+            "bitaxe",
+            "gamma",
+            "supra",
+            "ultra",
+            "touch",
+            "turbo-touch",
+            "gt-",
+            "naja-",
+        ]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
+pub fn merge_unified_models(
+    v1_models: &[CatalogModel],
+    v2_models: &[CatalogModel],
+) -> Vec<CatalogModel> {
+    let mut merged: Vec<CatalogModel> = Vec::new();
+    let mut push_unique = |m: CatalogModel| {
+        if !merged.iter().any(|x| x.id.eq_ignore_ascii_case(&m.id)) {
+            merged.push(m);
+        }
+    };
+
+    if v1_models.is_empty() && v2_models.is_empty() {
+        for (id, name) in [
+            ("z15e", "Antminer Z15e"),
+            ("z15", "Antminer Z15"),
+            ("z15j", "Antminer Z15j"),
+        ] {
+            push_unique(CatalogModel {
+                id: id.into(),
+                name: name.into(),
+                family_id: "z15".into(),
+            });
+        }
+    } else {
+        for m in v1_models {
+            push_unique(CatalogModel {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                family_id: if m.family_id.is_empty() {
+                    "z15".into()
+                } else {
+                    m.family_id.clone()
+                },
+            });
+        }
+        for m in v2_models {
+            push_unique(m.clone());
+        }
+    }
+
+    for (id, name) in [
+        ("nerdqaxe-pp", "NerdQAxe++ (BM1370)"),
+        ("bitaxe-gamma", "Bitaxe Gamma (BM1370)"),
+    ] {
+        push_unique(CatalogModel {
+            id: id.into(),
+            name: name.into(),
+            family_id: "bitaxe".into(),
+        });
+    }
+
+    let snapshot = merged.clone();
+    merged.sort_by(|a, b| {
+        let rank = |m: &CatalogModel| {
+            if is_axe_model(&m.id, &snapshot) {
+                match m.id.to_ascii_lowercase().as_str() {
+                    "nerdqaxe-pp" => 10,
+                    "bitaxe-gamma" => 11,
+                    _ => 12,
+                }
+            } else {
+                match m.id.to_ascii_lowercase().as_str() {
+                    "z15e" => 0,
+                    "z15" => 1,
+                    "z15j" => 2,
+                    "z15-pro" | "z15k" => 3,
+                    _ => 4,
+                }
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
 }
 
 pub fn compare_esp32_releases_desc(a: &Esp32Release, b: &Esp32Release) -> Ordering {
@@ -494,7 +604,7 @@ pub fn dock_status_summary(
     }
 }
 
-/// Maps raw stage identifiers from `una-flash-core` / `flash-cli` to the 6-step UI stepper:
+/// Maps raw stage identifiers from `una-flash-core` to the 6-step UI stepper:
 /// 0=Prepare, 1=Check, 2=Backup, 3=Write NAND, 4=Verify, 5=Done.
 pub fn stage_index(raw_stage: &str) -> Option<usize> {
     match raw_stage {
@@ -719,9 +829,15 @@ mod tests {
 
         let mut axe = AxeState::default();
         assert_eq!(axe.host, DEFAULT_AXE_HOST);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(axe.method, AxeFlashMethod::UsbSerial);
+        #[cfg(target_os = "android")]
         assert_eq!(axe.method, AxeFlashMethod::HttpOta);
         assert!(!axe.has_ready_firmware());
         assert!(!axe.can_flash());
+
+        // Switch to HTTP OTA to test app.bin validation and host checks
+        axe.method = AxeFlashMethod::HttpOta;
 
         // Invalid chip image fails verification and keeps flash disabled
         axe.set_file(
@@ -835,5 +951,71 @@ mod tests {
         rels.sort_by(compare_esp32_releases_desc);
         let versions: Vec<&str> = rels.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, vec!["1.1.0", "1.0.0", "1.0.0-rc.1"]);
+    }
+
+    #[test]
+    fn unified_model_detection_sorting_and_channel_filter() {
+        let models = vec![
+            CatalogModel {
+                id: "gamma-hex-70x".into(),
+                name: "Gamma Hex 70x".into(),
+                family_id: "bitaxe".into(),
+            },
+            CatalogModel {
+                id: "custom-board".into(),
+                name: "Custom Axe".into(),
+                family_id: "una-axe".into(),
+            },
+            CatalogModel {
+                id: "z15e".into(),
+                name: "Antminer Z15e".into(),
+                family_id: "z15".into(),
+            },
+        ];
+
+        assert!(is_axe_model("gamma-hex-70x", &models));
+        assert!(is_axe_model("GAMMA-HEX-70X", &models));
+        assert!(is_axe_model("nerdqaxe-pp", &models));
+        assert!(is_axe_model("bitaxe-gamma", &models));
+        assert!(is_axe_model("custom-board", &models));
+        assert!(is_axe_model("gamma-601", &[]));
+        assert!(is_axe_model("supra-400", &[]));
+        assert!(is_axe_model("ultra-204", &[]));
+        assert!(is_axe_model("max", &[]));
+        assert!(!is_axe_model("z15e", &models));
+        assert!(!is_axe_model("z15", &models));
+        assert!(!is_axe_model("z15j", &[]));
+
+        let merged = merge_unified_models(
+            &[CatalogModel {
+                id: "z15j".into(),
+                name: "Antminer Z15j".into(),
+                family_id: "z15".into(),
+            }],
+            &models,
+        );
+        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "z15e");
+        assert_eq!(ids[1], "z15j");
+        assert_eq!(ids[2], "nerdqaxe-pp");
+        assert_eq!(ids[3], "bitaxe-gamma");
+        assert!(ids.contains(&"gamma-hex-70x"));
+        assert!(ids.contains(&"custom-board"));
+
+        let offline = merge_unified_models(&[], &[]);
+        let offline_ids: Vec<&str> = offline.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            offline_ids,
+            vec!["z15e", "z15", "z15j", "nerdqaxe-pp", "bitaxe-gamma"]
+        );
+
+        assert!(ChannelFilter::All.matches("stable"));
+        assert!(ChannelFilter::All.matches("rc"));
+        assert!(ChannelFilter::Stable.matches("stable"));
+        assert!(ChannelFilter::Stable.matches("STABLE"));
+        assert!(!ChannelFilter::Stable.matches("rc"));
+        assert!(ChannelFilter::Rc.matches("rc"));
+        assert!(ChannelFilter::Rc.matches("RC"));
+        assert!(!ChannelFilter::Rc.matches("stable"));
     }
 }

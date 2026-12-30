@@ -1,4 +1,4 @@
-# Fixed controller-side operations of flash-cli. All inputs are validated pins.
+# Fixed controller-side operations of UNA Flash. All inputs are validated pins.
 set -eu
 umask 077
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:/opt/una/bin
@@ -93,7 +93,7 @@ if [ "$action" = snapshot ]; then
 fi
 state=$root/una-flash-$boot
 if [ "$action" = check ]; then
-    [ ! -e "$state" ] || fail 'A transaction exists for this boot. Use flash-cli status.'
+    [ ! -e "$state" ] || fail 'A transaction exists for this boot. Use UNA Flash Status.'
     work=$root/una-flash-inspect-$$
     mkdir -m 700 "$work" || fail 'Cannot claim temporary check directory'
 else

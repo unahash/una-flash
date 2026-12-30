@@ -64,7 +64,7 @@ pub fn generate(root: &Path, target: &str) -> Result<String> {
         .collect();
     let mut stack: Vec<_> = packages
         .iter()
-        .filter(|(_, p)| p["name"] == "una-flash-ui" || p["name"] == "flash-cli")
+        .filter(|(_, p)| p["name"] == "una-flash-ui")
         .map(|(id, _)| *id)
         .collect();
     let mut used = BTreeSet::new();

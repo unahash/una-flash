@@ -198,6 +198,70 @@ fn macos(root: &Path, release: &Path, out: File) -> Result<()> {
     archive(out, &entries)
 }
 
+fn verify_public_release_cmd(args: &mut impl Iterator<Item = String>) -> Result<()> {
+    const USAGE: &str = "usage: cargo run -p xtask -- verify-public-release --model <MODEL> --firmware <PATH> --sha256 <SHA256> [--allow-unsigned-local]";
+    let mut model: Option<String> = None;
+    let mut firmware: Option<PathBuf> = None;
+    let mut sha256: Option<String> = None;
+    let mut allow_unsigned_local = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--allow-unsigned-local" => {
+                allow_unsigned_local = true;
+            }
+            "--model" => {
+                let val = args.next().context("missing value for --model")?;
+                model = Some(val);
+            }
+            "--firmware" => {
+                let val = args.next().context("missing value for --firmware")?;
+                firmware = Some(PathBuf::from(val));
+            }
+            "--sha256" => {
+                let val = args.next().context("missing value for --sha256")?;
+                sha256 = Some(val);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--model=") {
+                    model = Some(val.to_owned());
+                } else if let Some(val) = other.strip_prefix("--firmware=") {
+                    firmware = Some(PathBuf::from(val));
+                } else if let Some(val) = other.strip_prefix("--sha256=") {
+                    sha256 = Some(val.to_owned());
+                } else {
+                    bail!("unexpected argument '{other}'\n{USAGE}");
+                }
+            }
+        }
+    }
+
+    let model = model.context(format!("missing --model\n{USAGE}"))?;
+    let firmware = firmware.context(format!("missing --firmware\n{USAGE}"))?;
+    let sha256 = sha256.context(format!("missing --sha256\n{USAGE}"))?;
+
+    una_flash_core::verify_public_release_with_options(
+        &firmware,
+        &sha256,
+        &model,
+        una_flash_core::ReleaseVerifyOptions {
+            allow_unsigned_local,
+        },
+    )?;
+
+    let out = serde_json::json!({
+        "ok": true,
+        "model": model,
+        "sha256": sha256.to_ascii_lowercase(),
+    });
+    println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -206,13 +270,24 @@ fn main() -> Result<()> {
         .unwrap();
     let mut args = env::args().skip(1);
     let Some(target) = args.next() else {
-        bail!("usage: cargo run -p xtask -- TARGET [release-output-dir] (build the target in release mode first)")
+        bail!(
+            "usage:\n  cargo run -p xtask -- TARGET [release-output-dir] (build the target in release mode first)\n  cargo run -p xtask -- notices TARGET DEST\n  cargo run -p xtask -- verify-public-release --model <MODEL> --firmware <PATH> --sha256 <SHA256> [--allow-unsigned-local]"
+        )
     };
+    if target == "-h" || target == "--help" {
+        println!(
+            "usage:\n  cargo run -p xtask -- TARGET [release-output-dir]\n  cargo run -p xtask -- notices TARGET DEST\n  cargo run -p xtask -- verify-public-release --model <MODEL> --firmware <PATH> --sha256 <SHA256> [--allow-unsigned-local]"
+        );
+        return Ok(());
+    }
     if target == "notices" {
         let triple = args.next().context("missing target")?;
         let dest = args.next().context("missing output file")?;
         fs::write(dest, notices::generate(root, &triple)?)?;
         return Ok(());
+    }
+    if target == "verify-public-release" {
+        return verify_public_release_cmd(&mut args);
     }
     let outdir = args
         .next()

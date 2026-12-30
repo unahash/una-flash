@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md)
 
-Exact dependency versions and source formats are pinned in `Cargo.lock`. Every desktop package bundles both the GUI application (`UNA Flash`) and `flash-cli` for the same architecture. Keep both binaries together in the same directory when relocating them (inside a macOS `.app` bundle, both live under `Contents/MacOS`).
+Exact dependency versions and source formats are pinned in `Cargo.lock`. Every desktop package ships the GUI-only `UNA Flash` application (`una-flash-ui`) for the target architecture.
 
 ## Desktop Targets
 
@@ -18,7 +18,7 @@ Run the commands below from the repository root, substituting `TARGET` from the 
 
 ```sh
 rustup target add "$TARGET"
-cargo build --locked --release --target "$TARGET" -p flash-cli -p una-flash-ui --bins
+cargo build --locked --release --target "$TARGET" -p una-flash-ui --bins
 cargo run --locked -p xtask -- "$TARGET"
 ```
 

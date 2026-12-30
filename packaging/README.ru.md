@@ -2,7 +2,7 @@
 
 [English version](README.md)
 
-Исходный формат и точные версии библиотек фиксирует `Cargo.lock`. Каждая настольная сборка содержит графическое приложение и `flash-cli` для той же архитектуры. При переносе файлов оставляйте их в одном каталоге. В `.app` оба находятся в `Contents/MacOS`.
+Исходный формат и точные версии библиотек фиксирует `Cargo.lock`. Каждая настольная сборка содержит только графическое приложение `UNA Flash` (`una-flash-ui`) для выбранной архитектуры.
 
 ## Настольные системы
 
@@ -18,7 +18,7 @@
 
 ```sh
 rustup target add "$TARGET"
-cargo build --locked --release --target "$TARGET" -p flash-cli -p una-flash-ui --bins
+cargo build --locked --release --target "$TARGET" -p una-flash-ui --bins
 cargo run --locked -p xtask -- "$TARGET"
 ```
 

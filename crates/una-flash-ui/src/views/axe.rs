@@ -5,7 +5,7 @@ use crate::i18n::strings;
 #[cfg(target_os = "android")]
 use crate::model::FileSlot;
 use crate::model::{
-    compare_esp32_releases_desc, AxeFileSlot, AxeFlashMethod, AxeUsbMode, SourceMode,
+    compare_esp32_releases_desc, AxeFileSlot, AxeFlashMethod, AxeUsbMode, ChannelFilter, SourceMode,
 };
 use crate::theme;
 use eframe::egui;
@@ -37,7 +37,7 @@ impl Flasher {
                         ui.set_width(ui.available_width());
                         match self.axe.source_mode {
                             SourceMode::Catalog => self.axe_catalog_section(ui, ctx),
-                            SourceMode::Local => self.axe_local_bin_section(ui),
+                            SourceMode::Local => self.axe_local_bin_section(ui, ctx),
                         }
                     });
             });
@@ -47,7 +47,7 @@ impl Flasher {
                 ui.add_space(10.0);
                 match self.axe.source_mode {
                     SourceMode::Catalog => self.axe_catalog_section(ui, ctx),
-                    SourceMode::Local => self.axe_local_bin_section(ui),
+                    SourceMode::Local => self.axe_local_bin_section(ui, ctx),
                 }
             });
         }
@@ -98,6 +98,11 @@ impl Flasher {
 
     fn axe_catalog_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = strings(self.lang);
+
+        // Single compact filter row matching Z15: shared Model dropdown + All | Stable | RC pills
+        self.model_filter_row(ui, ctx);
+        ui.add_space(8.0);
+
         let catalog = match &self.axe_catalog_state {
             AxeCatalogState::Loading => {
                 theme::surface_frame().show(ui, |ui| {
@@ -162,21 +167,36 @@ impl Flasher {
             ui.add_space(8.0);
         }
 
-        let mut releases = catalog.releases.clone();
+        let mut releases: Vec<_> = catalog
+            .releases
+            .iter()
+            .filter(|r| self.channel_filter.matches(&r.channel))
+            .cloned()
+            .collect();
         releases.sort_by(compare_esp32_releases_desc);
 
         if releases.is_empty() {
+            let filtered_out = !catalog.releases.is_empty();
             theme::surface_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new(s.axe_no_releases)
-                        .color(theme::TEXT_SECONDARY)
-                        .size(12.5),
+                    RichText::new(if filtered_out {
+                        s.axe_no_channel_releases
+                    } else {
+                        s.axe_no_releases
+                    })
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.5),
                 );
                 ui.add_space(6.0);
-                if ui.add(theme::compact_button(s.axe_tab_local_bin)).clicked() {
-                    self.axe.source_mode = SourceMode::Local;
-                }
+                ui.horizontal(|ui| {
+                    if filtered_out && ui.add(theme::compact_button(s.filter_all)).clicked() {
+                        self.channel_filter = ChannelFilter::All;
+                    }
+                    if ui.add(theme::compact_button(s.axe_tab_local_bin)).clicked() {
+                        self.axe.source_mode = SourceMode::Local;
+                    }
+                });
             });
             return;
         }
@@ -319,17 +339,27 @@ impl Flasher {
         self.axe_verification_summary(ui);
     }
 
-    fn axe_local_bin_section(&mut self, ui: &mut egui::Ui) {
+    fn axe_local_bin_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let width = ui.available_width();
-        self.axe_file_row(ui, AxeFileSlot::App, width);
-        #[cfg(not(target_os = "android"))]
-        {
-            ui.add_space(8.0);
-            self.axe_file_row(ui, AxeFileSlot::Merged, width);
-            ui.add_space(8.0);
-            self.axe_file_row(ui, AxeFileSlot::Bootloader, width);
-            ui.add_space(8.0);
-            self.axe_file_row(ui, AxeFileSlot::PartitionTable, width);
+        self.model_selector_combo(ui, ctx, width);
+        ui.add_space(10.0);
+        match self.axe.method {
+            AxeFlashMethod::HttpOta => {
+                self.axe_file_row(ui, AxeFileSlot::App, width);
+            }
+            #[cfg(not(target_os = "android"))]
+            AxeFlashMethod::UsbSerial => match self.axe.usb_mode {
+                AxeUsbMode::Merged => {
+                    self.axe_file_row(ui, AxeFileSlot::Merged, width);
+                }
+                AxeUsbMode::PreserveNvs => {
+                    self.axe_file_row(ui, AxeFileSlot::Bootloader, width);
+                    ui.add_space(8.0);
+                    self.axe_file_row(ui, AxeFileSlot::PartitionTable, width);
+                    ui.add_space(8.0);
+                    self.axe_file_row(ui, AxeFileSlot::App, width);
+                }
+            },
         }
     }
 
@@ -516,8 +546,13 @@ impl Flasher {
                     .strong(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let transport = match self.axe.method {
+                    #[cfg(not(target_os = "android"))]
+                    AxeFlashMethod::UsbSerial => "COM / USB",
+                    AxeFlashMethod::HttpOta => "HTTP OTA",
+                };
                 ui.label(
-                    RichText::new("ESP32-S3")
+                    RichText::new(transport)
                         .color(theme::TEXT_MUTED)
                         .size(11.5)
                         .strong(),
@@ -529,7 +564,7 @@ impl Flasher {
     fn axe_device_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, inner_w: f32) {
         let s = strings(self.lang);
 
-        // Method switcher: HTTP OTA (Desktop + Android) | USB-C Serial (Desktop only)
+        // Method switcher: COM / USB (Desktop default) | Wi-Fi OTA (HTTP)
         egui::Frame::new()
             .fill(theme::BG_INPUT)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUB))
@@ -538,15 +573,6 @@ impl Flasher {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if theme::segmented_tab(
-                        ui,
-                        self.axe.method == AxeFlashMethod::HttpOta,
-                        s.axe_method_http_ota,
-                    )
-                    .clicked()
-                    {
-                        self.axe.method = AxeFlashMethod::HttpOta;
-                    }
                     #[cfg(not(target_os = "android"))]
                     if theme::segmented_tab(
                         ui,
@@ -559,6 +585,15 @@ impl Flasher {
                         if self.axe_ports.is_empty() {
                             self.refresh_axe_ports(ctx);
                         }
+                    }
+                    if theme::segmented_tab(
+                        ui,
+                        self.axe.method == AxeFlashMethod::HttpOta,
+                        s.axe_method_http_ota,
+                    )
+                    .clicked()
+                    {
+                        self.axe.method = AxeFlashMethod::HttpOta;
                     }
                 });
             });
@@ -657,7 +692,6 @@ impl Flasher {
 
         ui.add_space(8.0);
         let can_probe = !self.axe.busy && !self.axe.host.trim().is_empty();
-        let can_flash = self.axe.can_flash();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             if ui
@@ -668,15 +702,6 @@ impl Flasher {
                 .clicked()
             {
                 self.start_axe_probe(ctx);
-            }
-            if ui
-                .add_enabled(
-                    can_flash,
-                    theme::primary_button_sized(s.axe_flash_ota, 32.0),
-                )
-                .clicked()
-            {
-                self.start_axe_ota(ctx);
             }
             #[cfg(not(target_os = "android"))]
             if self.axe.probed_device.is_some()
@@ -731,6 +756,30 @@ impl Flasher {
                         RichText::new(details.join(" · "))
                             .color(theme::TEXT_SECONDARY)
                             .size(11.5),
+                    );
+                }
+            });
+        } else if !self.axe.busy && self.axe.status.is_empty() && !self.axe.completed {
+            ui.add_space(12.0);
+            theme::surface_frame().show(ui, |ui| {
+                ui.set_width((inner_w - 26.0).max(100.0));
+                ui.label(
+                    RichText::new(s.guide_title)
+                        .color(theme::TEXT_PRIMARY)
+                        .size(12.5)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                for line in [
+                    s.axe_guide_step_1,
+                    s.axe_ota_guide_step_2,
+                    s.axe_guide_step_3,
+                ] {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line).color(theme::TEXT_SECONDARY).size(12.0),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -809,6 +858,15 @@ impl Flasher {
             }
         });
 
+        ui.add_space(4.0);
+        let mode_hint = match self.axe.usb_mode {
+            AxeUsbMode::Merged => s.axe_usb_mode_merged_hint,
+            AxeUsbMode::PreserveNvs => s.axe_usb_mode_preserve_nvs_hint,
+        };
+        ui.add(
+            egui::Label::new(RichText::new(mode_hint).color(theme::TEXT_MUTED).size(11.5)).wrap(),
+        );
+
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -826,15 +884,26 @@ impl Flasher {
                 });
         });
 
-        ui.add_space(12.0);
-        if ui
-            .add_enabled(
-                self.axe.can_flash(),
-                theme::primary_button_sized(s.axe_flash_usb, 34.0),
-            )
-            .clicked()
-        {
-            self.start_axe_usb(ctx);
+        if !self.axe.busy && self.axe.status.is_empty() && !self.axe.completed {
+            ui.add_space(12.0);
+            theme::surface_frame().show(ui, |ui| {
+                ui.set_width((inner_w - 26.0).max(100.0));
+                ui.label(
+                    RichText::new(s.guide_title)
+                        .color(theme::TEXT_PRIMARY)
+                        .size(12.5)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                for line in [s.axe_guide_step_1, s.axe_guide_step_2, s.axe_guide_step_3] {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line).color(theme::TEXT_SECONDARY).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
         }
     }
 }

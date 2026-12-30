@@ -11,9 +11,11 @@ use crate::mobile;
 use crate::model::AxeFlashMethod;
 #[cfg(not(target_os = "android"))]
 use crate::model::AxeUsbMode;
-use crate::model::{stage_index, AxeFileSlot, Checked, Document, Operation};
 #[cfg(target_os = "android")]
-use crate::model::{FileSlot, TargetFamily};
+use crate::model::FileSlot;
+use crate::model::{
+    is_axe_model, stage_index, AxeFileSlot, Checked, Document, Operation, TargetFamily,
+};
 use anyhow::{Context, Result};
 use eframe::egui;
 use serde_json::Value;
@@ -672,8 +674,15 @@ impl Flasher {
                 }
                 Event::CatalogLoaded(result) => match result {
                     Ok((v1, v2, releases)) => {
-                        let has_selected = v1.models.iter().any(|m| m.id == self.selected_model)
-                            || v2.models.iter().any(|m| m.id == self.selected_model);
+                        let has_selected = v1
+                            .models
+                            .iter()
+                            .any(|m| m.id.eq_ignore_ascii_case(&self.selected_model))
+                            || v2
+                                .models
+                                .iter()
+                                .any(|m| m.id.eq_ignore_ascii_case(&self.selected_model))
+                            || is_axe_model(&self.selected_model, &v2.models);
                         if !has_selected {
                             let find = |id: &str| {
                                 v1.models.iter().any(|m| m.id == id)
@@ -687,6 +696,11 @@ impl Flasher {
                                 self.selected_model = first.id.clone();
                             }
                         }
+                        self.target_family = if is_axe_model(&self.selected_model, &v2.models) {
+                            TargetFamily::UnaAxe
+                        } else {
+                            TargetFamily::AntminerZ15
+                        };
                         self.self_update = Some(catalog::check_self_update(
                             CURRENT_VERSION,
                             catalog::current_platform(),
@@ -775,8 +789,12 @@ impl Flasher {
                         let still_present = !self.axe.selected_port.is_empty()
                             && ports.iter().any(|p| p.port == self.axe.selected_port);
                         if !still_present {
-                            self.axe.selected_port =
-                                ports.first().map(|p| p.port.clone()).unwrap_or_default();
+                            self.axe.selected_port = ports
+                                .iter()
+                                .find(|p| p.likely_esp32)
+                                .or_else(|| ports.first())
+                                .map(|p| p.port.clone())
+                                .unwrap_or_default();
                         }
                         self.axe_ports = ports;
                     }

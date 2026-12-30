@@ -47,39 +47,6 @@ impl Flasher {
                 theme::TEXT_MUTED,
             );
 
-            // Segmented device family switcher: Antminer Z15 | UNA Axe (ESP32-S3)
-            let switching_allowed = !self.busy && !self.axe.busy;
-            ui.add_enabled_ui(switching_allowed, |ui| {
-                egui::Frame::new()
-                    .fill(theme::BG_INPUT)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUB))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(2))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            if theme::segmented_tab(
-                                ui,
-                                self.target_family == TargetFamily::AntminerZ15,
-                                s.family_z15,
-                            )
-                            .clicked()
-                            {
-                                self.target_family = TargetFamily::AntminerZ15;
-                            }
-                            if theme::segmented_tab(
-                                ui,
-                                self.target_family == TargetFamily::UnaAxe,
-                                s.family_una_axe,
-                            )
-                            .clicked()
-                            {
-                                self.target_family = TargetFamily::UnaAxe;
-                            }
-                        });
-                    });
-            });
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 

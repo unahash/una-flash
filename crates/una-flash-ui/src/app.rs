@@ -18,7 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(not(target_os = "android"))]
 use una_flash_core::catalog;
 use una_flash_core::catalog::{
-    CatalogV1, CatalogV2, DownloadOutcome, Esp32Catalog, FlashReleases, SelfUpdateInfo,
+    CatalogModel, CatalogV1, CatalogV2, DownloadOutcome, Esp32Catalog, FlashReleases,
+    SelfUpdateInfo,
 };
 use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport, AxeUsbReport, SerialPortInfo};
 
@@ -247,6 +248,26 @@ impl Flasher {
         #[cfg(not(target_os = "android"))]
         {
             catalog::default_cache_dir()
+        }
+    }
+
+    pub(crate) fn all_models(&self) -> Vec<CatalogModel> {
+        match &self.catalog_state {
+            CatalogState::Ready { v1, v2 } => {
+                let v1_models: Vec<CatalogModel> = v1
+                    .models
+                    .iter()
+                    .map(|m| CatalogModel {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        family_id: "z15".into(),
+                    })
+                    .collect();
+                crate::model::merge_unified_models(&v1_models, &v2.models)
+            }
+            CatalogState::Loading | CatalogState::Offline(_) => {
+                crate::model::merge_unified_models(&[], &[])
+            }
         }
     }
 

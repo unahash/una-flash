@@ -25,3 +25,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 url = "2"
 zeroize = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+espflash = { version = "4.7.0", default-features = false, features = ["serialport"] }
+serialport = { version = "4", default-features = false }

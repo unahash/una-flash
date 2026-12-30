@@ -1,6 +1,6 @@
-use crate::app::{CatalogState, Flasher};
+use crate::app::{AxeCatalogState, CatalogState, Flasher};
 use crate::i18n::{strings, Lang};
-use crate::model::{dock_status_summary, Operation};
+use crate::model::{dock_status_summary, AxeFlashMethod, Operation, TargetFamily};
 use crate::theme;
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
@@ -47,10 +47,50 @@ impl Flasher {
                 theme::TEXT_MUTED,
             );
 
+            // Segmented device family switcher: Antminer Z15 | UNA Axe (ESP32-S3)
+            let switching_allowed = !self.busy && !self.axe.busy;
+            ui.add_enabled_ui(switching_allowed, |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUB))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if theme::segmented_tab(
+                                ui,
+                                self.target_family == TargetFamily::AntminerZ15,
+                                s.family_z15,
+                            )
+                            .clicked()
+                            {
+                                self.target_family = TargetFamily::AntminerZ15;
+                            }
+                            if theme::segmented_tab(
+                                ui,
+                                self.target_family == TargetFamily::UnaAxe,
+                                s.family_una_axe,
+                            )
+                            .clicked()
+                            {
+                                self.target_family = TargetFamily::UnaAxe;
+                            }
+                        });
+                    });
+            });
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                let loading = matches!(self.catalog_state, CatalogState::Loading);
+                let loading = match self.target_family {
+                    TargetFamily::AntminerZ15 => {
+                        matches!(self.catalog_state, CatalogState::Loading)
+                    }
+                    TargetFamily::UnaAxe => {
+                        matches!(self.axe_catalog_state, AxeCatalogState::Loading)
+                    }
+                };
                 if ui
                     .add_enabled(
                         !loading,
@@ -59,6 +99,10 @@ impl Flasher {
                     .clicked()
                 {
                     self.refresh_catalog(ctx);
+                    #[cfg(not(target_os = "android"))]
+                    if self.target_family == TargetFamily::UnaAxe {
+                        self.refresh_axe_ports(ctx);
+                    }
                 }
 
                 // Compact 6-language selector
@@ -98,35 +142,67 @@ impl Flasher {
                     }
                 }
 
-                match &self.catalog_state {
-                    CatalogState::Loading => {
-                        theme::status_dot_pill(
-                            ui,
-                            theme::AMBER,
-                            s.syncing,
-                            theme::BG_CARD,
-                            theme::TEXT_SECONDARY,
-                        );
-                    }
-                    CatalogState::Ready { .. } => {
-                        theme::status_dot_pill(
-                            ui,
-                            theme::SUCCESS,
-                            "unahash.com",
-                            theme::BG_CARD,
-                            theme::TEXT_PRIMARY,
-                        );
-                    }
-                    CatalogState::Offline(reason) => {
-                        theme::status_dot_pill(
-                            ui,
-                            theme::CRIMSON,
-                            s.offline,
-                            theme::CRIMSON_TINT,
-                            theme::CRIMSON,
-                        )
-                        .on_hover_text(reason);
-                    }
+                match self.target_family {
+                    TargetFamily::AntminerZ15 => match &self.catalog_state {
+                        CatalogState::Loading => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::AMBER,
+                                s.syncing,
+                                theme::BG_CARD,
+                                theme::TEXT_SECONDARY,
+                            );
+                        }
+                        CatalogState::Ready { .. } => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::SUCCESS,
+                                "unahash.com",
+                                theme::BG_CARD,
+                                theme::TEXT_PRIMARY,
+                            );
+                        }
+                        CatalogState::Offline(reason) => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::CRIMSON,
+                                s.offline,
+                                theme::CRIMSON_TINT,
+                                theme::CRIMSON,
+                            )
+                            .on_hover_text(reason);
+                        }
+                    },
+                    TargetFamily::UnaAxe => match &self.axe_catalog_state {
+                        AxeCatalogState::Loading => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::AMBER,
+                                s.syncing,
+                                theme::BG_CARD,
+                                theme::TEXT_SECONDARY,
+                            );
+                        }
+                        AxeCatalogState::Ready(_) => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::SUCCESS,
+                                "unahash.com",
+                                theme::BG_CARD,
+                                theme::TEXT_PRIMARY,
+                            );
+                        }
+                        AxeCatalogState::Offline(reason) => {
+                            theme::status_dot_pill(
+                                ui,
+                                theme::CRIMSON,
+                                s.offline,
+                                theme::CRIMSON_TINT,
+                                theme::CRIMSON,
+                            )
+                            .on_hover_text(reason);
+                        }
+                    },
                 }
             });
         });
@@ -138,6 +214,10 @@ impl Flasher {
         ctx: &egui::Context,
         dialog_open: bool,
     ) {
+        if self.target_family == TargetFamily::UnaAxe {
+            self.bottom_dock_axe(ui, ctx, dialog_open);
+            return;
+        }
         let s = strings(self.lang);
         let dl_frac = self.active_download.as_ref().map(|dl| {
             if dl.total > 0 {
@@ -257,6 +337,201 @@ impl Flasher {
                     .clicked()
                 {
                     self.start(Operation::Check, ctx);
+                }
+
+                let log_label = if self.log.is_empty() {
+                    s.log_button.to_owned()
+                } else {
+                    format!("{} ({})", s.log_button, self.log.len())
+                };
+                let (log_bg, log_border, log_fg) = if self.show_log_drawer {
+                    (theme::ORANGE_TINT, theme::ORANGE_BORDER, theme::ORANGE)
+                } else {
+                    (Color32::TRANSPARENT, theme::BORDER, theme::TEXT_SECONDARY)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(log_label).color(log_fg).size(12.5))
+                            .fill(log_bg)
+                            .stroke(Stroke::new(1.0_f32, log_border))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(0.0, 36.0)),
+                    )
+                    .clicked()
+                {
+                    self.show_log_drawer = !self.show_log_drawer;
+                }
+            });
+        });
+    }
+
+    fn bottom_dock_axe(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dialog_open: bool) {
+        let s = strings(self.lang);
+        let dl_frac = self.axe_download.as_ref().map(|dl| {
+            if dl.total > 0 {
+                (dl.downloaded as f32 / dl.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let flash_frac = self.axe.progress.as_ref().map(|(_, done, total)| {
+            if *total > 0 {
+                (*done as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        let has_fw = self.axe.has_ready_firmware();
+
+        let (dot_color, bar_color, status_text) = if let Some(dl) = &self.axe_download {
+            let pct = dl_frac.unwrap_or(0.0) * 100.0;
+            (
+                theme::ORANGE,
+                theme::ORANGE,
+                format!(
+                    "{} {} / {} ({:.0}%)",
+                    s.downloading,
+                    theme::human_size(dl.downloaded),
+                    theme::human_size(dl.total),
+                    pct
+                ),
+            )
+        } else if let Some((stage, done, total)) = &self.axe.progress {
+            let pct = flash_frac.unwrap_or(0.0) * 100.0;
+            (
+                theme::ORANGE,
+                theme::ORANGE,
+                format!(
+                    "{stage}: {} / {} ({:.0}%)",
+                    theme::human_size(*done),
+                    theme::human_size(*total),
+                    pct
+                ),
+            )
+        } else if self.axe.error {
+            (
+                theme::CRIMSON,
+                theme::CRIMSON,
+                if self.axe.status.is_empty() {
+                    s.status_error_default.to_owned()
+                } else {
+                    self.axe.status.clone()
+                },
+            )
+        } else if self.axe.completed {
+            (
+                theme::SUCCESS,
+                theme::ORANGE,
+                if self.axe.status.is_empty() {
+                    s.axe_ota_done.to_owned()
+                } else {
+                    self.axe.status.clone()
+                },
+            )
+        } else if self.axe.busy {
+            (
+                theme::ORANGE,
+                theme::ORANGE,
+                if self.axe.status.is_empty() {
+                    s.status_busy_default.to_owned()
+                } else {
+                    self.axe.status.clone()
+                },
+            )
+        } else if has_fw {
+            (theme::SKY, theme::ORANGE, s.axe_status_ready.to_owned())
+        } else {
+            (
+                theme::TEXT_MUTED,
+                theme::ORANGE,
+                s.axe_status_idle.to_owned(),
+            )
+        };
+
+        let show_bar = self.axe_download.is_some() || self.axe.busy;
+        let bar_fraction = dl_frac.or(flash_frac);
+
+        ui.horizontal(|ui| {
+            let right_w = 356.0_f32.min(ui.available_width() * 0.58);
+            let left_w = (ui.available_width() - right_w - 12.0).max(120.0);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 40.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        theme::paint_dot(ui, dot_color, 8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&status_text)
+                                    .color(if self.axe.error {
+                                        theme::CRIMSON
+                                    } else if self.axe.completed {
+                                        theme::TEXT_PRIMARY
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    })
+                                    .size(12.5),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&status_text);
+                    });
+                    if show_bar {
+                        theme::thin_progress_bar(ui, bar_fraction, bar_color, 4.0);
+                    }
+                },
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let can_flash = !dialog_open && self.axe.can_flash();
+                match self.axe.method {
+                    AxeFlashMethod::HttpOta => {
+                        if ui
+                            .add_enabled(
+                                can_flash,
+                                theme::primary_button_sized(s.axe_flash_ota, 36.0),
+                            )
+                            .clicked()
+                        {
+                            self.start_axe_ota(ctx);
+                        }
+                        let can_probe =
+                            !dialog_open && !self.axe.busy && !self.axe.host.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_probe,
+                                theme::secondary_button_sized(s.axe_check_device, 36.0),
+                            )
+                            .clicked()
+                        {
+                            self.start_axe_probe(ctx);
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    AxeFlashMethod::UsbSerial => {
+                        if ui
+                            .add_enabled(
+                                can_flash,
+                                theme::primary_button_sized(s.axe_flash_usb, 36.0),
+                            )
+                            .clicked()
+                        {
+                            self.start_axe_usb(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                !dialog_open && !self.axe.busy,
+                                theme::secondary_button_sized(s.refresh, 36.0),
+                            )
+                            .clicked()
+                        {
+                            self.refresh_axe_ports(ctx);
+                        }
+                    }
                 }
 
                 let log_label = if self.log.is_empty() {

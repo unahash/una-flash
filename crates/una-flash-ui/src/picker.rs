@@ -325,6 +325,154 @@ impl Flasher {
         }
     }
 
+    pub(crate) fn show_axe_picker(&mut self, ctx: &egui::Context) {
+        let Some((slot, picker)) = self.axe_picker.as_mut() else {
+            return;
+        };
+        let s = strings(self.lang);
+        let selected_slot = *slot;
+        let mut open = true;
+        let mut selected = None;
+        let mut navigate = None;
+        let mut cancel = false;
+        let mut refresh = false;
+        let modal_size =
+            (ctx.screen_rect().size() - Vec2::splat(36.0)).min(Vec2::new(560.0, 440.0));
+        egui::Window::new(slot.label_for(self.lang))
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(modal_size)
+            .constrain(true)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(s.picker_path_label)
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.0),
+                );
+                ui.add_space(6.0);
+                let (place_nav, do_refresh) =
+                    picker_places_strip(ui, picker, s.picker_drives_refresh);
+                if place_nav.is_some() {
+                    navigate = place_nav;
+                }
+                refresh |= do_refresh;
+
+                ui.add_space(6.0);
+                let (up_nav, submit_path) = picker_nav_bar(ui, picker, s.picker_up, s.picker_go);
+                if up_nav.is_some() {
+                    navigate = up_nav;
+                }
+
+                if !picker.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.colored_label(theme::CRIMSON, &picker.error);
+                }
+                ui.add_space(6.0);
+
+                let list_h = (ui.available_height() - 48.0).max(120.0);
+                theme::surface_frame()
+                    .inner_margin(Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(list_h);
+                        if picker.entries.is_empty() {
+                            if picker.error.is_empty() {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new(s.picker_empty_dir)
+                                            .color(theme::TEXT_MUTED)
+                                            .size(12.5),
+                                    );
+                                });
+                            }
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 30.0, picker.entries.len(), |ui, rows| {
+                                    for i in rows {
+                                        let (path, dir, size) = &picker.entries[i];
+                                        let name =
+                                            path.file_name().unwrap_or_default().to_string_lossy();
+                                        if picker_entry_row(ui, *dir, &name, *size).clicked() {
+                                            if *dir {
+                                                navigate = Some(path.clone());
+                                            } else {
+                                                selected = Some(path.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    });
+
+                ui.add_space(8.0);
+                let mut open_clicked = false;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut picker.show_hidden,
+                            RichText::new(s.picker_hidden)
+                                .color(theme::TEXT_SECONDARY)
+                                .size(12.0),
+                        )
+                        .changed()
+                    {
+                        navigate = Some(picker.directory.clone());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(theme::primary_button_sized(s.picker_open, 30.0))
+                            .clicked()
+                        {
+                            open_clicked = true;
+                        }
+                        if ui
+                            .add(theme::compact_button_sized(s.cancel, Vec2::new(0.0, 30.0)))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+
+                if submit_path || open_clicked {
+                    let path = picker.directory.join(picker.location.trim());
+                    if path.is_file() {
+                        selected = Some(path);
+                    } else if path.is_dir() {
+                        navigate = Some(path);
+                    } else {
+                        picker.error = s.picker_not_found.into();
+                    }
+                }
+            });
+        if refresh {
+            picker.refresh_places();
+        } else if let Some(path) = navigate {
+            picker.open(path);
+        }
+        if let Some(path) = selected {
+            let doc = crate::model::Document {
+                location: path.to_string_lossy().into_owned(),
+                label: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            self.axe.selected_release_id = None;
+            self.axe.set_file(selected_slot, doc, None);
+            open = false;
+        }
+        if !open || cancel {
+            self.axe_picker = None;
+        }
+    }
+
     pub(crate) fn show_sd_picker(&mut self, ctx: &egui::Context) {
         let Some((firmware, sha256, picker)) = self.sd_picker.as_mut() else {
             return;

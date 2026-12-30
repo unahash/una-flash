@@ -3,8 +3,222 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use una_flash_core::catalog::{channel_rank, parse_semver, ManualNandRelease};
+use std::path::Path;
+use una_flash_core::catalog::{channel_rank, parse_semver, Esp32Release, ManualNandRelease};
+use una_flash_core::esp32::{
+    verify_esp32s3_image, AxeDeviceInfo, Esp32ImageKind, VerifiedEsp32Image, DEFAULT_AXE_HOST,
+    DEFAULT_SERIAL_BAUD,
+};
 use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TargetFamily {
+    #[default]
+    AntminerZ15,
+    UnaAxe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AxeFlashMethod {
+    #[default]
+    HttpOta,
+    #[cfg(not(target_os = "android"))]
+    UsbSerial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AxeUsbMode {
+    #[default]
+    Merged,
+    PreserveNvs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxeFileSlot {
+    App,
+    Merged,
+    Bootloader,
+    PartitionTable,
+}
+
+impl AxeFileSlot {
+    pub fn image_kind(self) -> Esp32ImageKind {
+        match self {
+            Self::App => Esp32ImageKind::App,
+            Self::Merged => Esp32ImageKind::Merged,
+            Self::Bootloader => Esp32ImageKind::Bootloader,
+            Self::PartitionTable => Esp32ImageKind::PartitionTable,
+        }
+    }
+
+    pub fn label_for(self, lang: Lang) -> &'static str {
+        let s = strings(lang);
+        match self {
+            Self::App => s.axe_slot_app,
+            Self::Merged => s.axe_slot_merged,
+            Self::Bootloader => s.axe_slot_bootloader,
+            Self::PartitionTable => s.axe_slot_partition_table,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AxeState {
+    pub source_mode: SourceMode,
+    pub method: AxeFlashMethod,
+    pub usb_mode: AxeUsbMode,
+    pub host: String,
+    pub selected_port: String,
+    pub baud: u32,
+    pub app_file: Document,
+    pub merged_file: Document,
+    pub bootloader_file: Document,
+    pub partition_table_file: Document,
+    pub app_verified: Option<std::result::Result<VerifiedEsp32Image, String>>,
+    pub merged_verified: Option<std::result::Result<VerifiedEsp32Image, String>>,
+    pub bootloader_verified: Option<std::result::Result<VerifiedEsp32Image, String>>,
+    pub partition_table_verified: Option<std::result::Result<VerifiedEsp32Image, String>>,
+    pub selected_release_id: Option<String>,
+    pub probed_device: Option<AxeDeviceInfo>,
+    pub busy: bool,
+    pub progress: Option<(String, u64, u64)>,
+    pub status: String,
+    pub error: bool,
+    pub completed: bool,
+}
+
+impl Default for AxeState {
+    fn default() -> Self {
+        Self {
+            source_mode: SourceMode::Catalog,
+            method: AxeFlashMethod::HttpOta,
+            usb_mode: AxeUsbMode::Merged,
+            host: DEFAULT_AXE_HOST.into(),
+            selected_port: String::new(),
+            baud: DEFAULT_SERIAL_BAUD,
+            app_file: Document::default(),
+            merged_file: Document::default(),
+            bootloader_file: Document::default(),
+            partition_table_file: Document::default(),
+            app_verified: None,
+            merged_verified: None,
+            bootloader_verified: None,
+            partition_table_verified: None,
+            selected_release_id: None,
+            probed_device: None,
+            busy: false,
+            progress: None,
+            status: String::new(),
+            error: false,
+            completed: false,
+        }
+    }
+}
+
+impl AxeState {
+    pub fn file(&self, slot: AxeFileSlot) -> &Document {
+        match slot {
+            AxeFileSlot::App => &self.app_file,
+            AxeFileSlot::Merged => &self.merged_file,
+            AxeFileSlot::Bootloader => &self.bootloader_file,
+            AxeFileSlot::PartitionTable => &self.partition_table_file,
+        }
+    }
+
+    pub fn verified(
+        &self,
+        slot: AxeFileSlot,
+    ) -> Option<&std::result::Result<VerifiedEsp32Image, String>> {
+        match slot {
+            AxeFileSlot::App => self.app_verified.as_ref(),
+            AxeFileSlot::Merged => self.merged_verified.as_ref(),
+            AxeFileSlot::Bootloader => self.bootloader_verified.as_ref(),
+            AxeFileSlot::PartitionTable => self.partition_table_verified.as_ref(),
+        }
+    }
+
+    pub fn set_file(&mut self, slot: AxeFileSlot, doc: Document, expected_sha256: Option<&str>) {
+        let verified = if doc.location.trim().is_empty() || doc.location.starts_with("content://") {
+            None
+        } else {
+            Some(
+                verify_esp32s3_image(Path::new(&doc.location), slot.image_kind(), expected_sha256)
+                    .map_err(|e| format!("{e:#}")),
+            )
+        };
+        match slot {
+            AxeFileSlot::App => {
+                self.app_file = doc;
+                self.app_verified = verified;
+            }
+            AxeFileSlot::Merged => {
+                self.merged_file = doc;
+                self.merged_verified = verified;
+            }
+            AxeFileSlot::Bootloader => {
+                self.bootloader_file = doc;
+                self.bootloader_verified = verified;
+            }
+            AxeFileSlot::PartitionTable => {
+                self.partition_table_file = doc;
+                self.partition_table_verified = verified;
+            }
+        }
+        self.completed = false;
+        self.error = false;
+        self.status.clear();
+    }
+
+    pub fn has_ready_firmware(&self) -> bool {
+        let slot_ok = |slot: AxeFileSlot| {
+            let doc = self.file(slot);
+            if doc.location.trim().is_empty() {
+                return false;
+            }
+            if doc.location.starts_with("content://") {
+                return true;
+            }
+            matches!(self.verified(slot), Some(Ok(_)))
+        };
+
+        match self.method {
+            AxeFlashMethod::HttpOta => slot_ok(AxeFileSlot::App),
+            #[cfg(not(target_os = "android"))]
+            AxeFlashMethod::UsbSerial => match self.usb_mode {
+                AxeUsbMode::Merged => slot_ok(AxeFileSlot::Merged),
+                AxeUsbMode::PreserveNvs => {
+                    slot_ok(AxeFileSlot::Bootloader)
+                        && slot_ok(AxeFileSlot::PartitionTable)
+                        && slot_ok(AxeFileSlot::App)
+                }
+            },
+        }
+    }
+
+    pub fn can_flash(&self) -> bool {
+        if self.busy || !self.has_ready_firmware() {
+            return false;
+        }
+        match self.method {
+            AxeFlashMethod::HttpOta => !self.host.trim().is_empty(),
+            #[cfg(not(target_os = "android"))]
+            AxeFlashMethod::UsbSerial => !self.selected_port.trim().is_empty(),
+        }
+    }
+
+    pub fn invalidate_probe(&mut self) {
+        self.probed_device = None;
+        self.completed = false;
+        self.error = false;
+        self.status.clear();
+    }
+}
+
+pub fn compare_esp32_releases_desc(a: &Esp32Release, b: &Esp32Release) -> Ordering {
+    compare_versions_desc(&a.version, &b.version)
+        .then_with(|| channel_rank(&a.channel).cmp(&channel_rank(&b.channel)))
+        .then_with(|| b.id.cmp(&a.id))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -59,7 +273,7 @@ impl FileSlot {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     /// A desktop path or an Android SAF document URI.
     pub location: String,
@@ -453,5 +667,172 @@ mod tests {
             dock_status_summary(Lang::En, false, false, true, false, true, ""),
             "Flashing completed!"
         );
+    }
+
+    #[test]
+    fn una_axe_target_family_and_state_transitions() {
+        use std::fs;
+        use una_flash_core::catalog::{Esp32Artifact, Esp32Release};
+        use una_flash_core::esp32::{
+            ESP32S3_CHIP_ID, ESP_IMAGE_MAGIC, ESP_PARTITION_MAGIC, MAX_ESP32_APP_BYTES, OFFSET_APP,
+            OFFSET_PARTITION_TABLE,
+        };
+
+        assert_eq!(TargetFamily::default(), TargetFamily::AntminerZ15);
+        let family = TargetFamily::UnaAxe;
+        assert_ne!(family, TargetFamily::AntminerZ15);
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_img = |chip: u16, len: usize| {
+            let mut b = vec![0u8; len];
+            b[0] = ESP_IMAGE_MAGIC;
+            b[12..14].copy_from_slice(&chip.to_le_bytes());
+            b
+        };
+        let make_pt = || {
+            let mut pt = vec![0xFFu8; 0x1000];
+            pt[0..2].copy_from_slice(&ESP_PARTITION_MAGIC.to_le_bytes());
+            pt[2] = 0x00;
+            pt[3] = 0x10;
+            pt[4..8].copy_from_slice(&OFFSET_APP.to_le_bytes());
+            pt[8..12].copy_from_slice(&(MAX_ESP32_APP_BYTES as u32).to_le_bytes());
+            pt[12..17].copy_from_slice(b"ota_0");
+            pt
+        };
+
+        let app_path = dir.path().join("app.bin");
+        fs::write(&app_path, make_img(ESP32S3_CHIP_ID, 2048)).unwrap();
+        let bad_app_path = dir.path().join("bad-app.bin");
+        fs::write(&bad_app_path, make_img(0x0000, 2048)).unwrap();
+        let bl_path = dir.path().join("bootloader.bin");
+        fs::write(&bl_path, make_img(ESP32S3_CHIP_ID, 1024)).unwrap();
+        let pt_path = dir.path().join("partition-table.bin");
+        fs::write(&pt_path, make_pt()).unwrap();
+        let merged_path = dir.path().join("merged.bin");
+        let mut merged = vec![0xFFu8; OFFSET_APP as usize + 512];
+        merged[0..1024].copy_from_slice(&make_img(ESP32S3_CHIP_ID, 1024));
+        merged[OFFSET_PARTITION_TABLE as usize..OFFSET_PARTITION_TABLE as usize + 0x1000]
+            .copy_from_slice(&make_pt());
+        merged[OFFSET_APP as usize..OFFSET_APP as usize + 512]
+            .copy_from_slice(&make_img(ESP32S3_CHIP_ID, 512));
+        fs::write(&merged_path, &merged).unwrap();
+
+        let mut axe = AxeState::default();
+        assert_eq!(axe.host, DEFAULT_AXE_HOST);
+        assert_eq!(axe.method, AxeFlashMethod::HttpOta);
+        assert!(!axe.has_ready_firmware());
+        assert!(!axe.can_flash());
+
+        // Invalid chip image fails verification and keeps flash disabled
+        axe.set_file(
+            AxeFileSlot::App,
+            Document {
+                location: bad_app_path.to_string_lossy().into_owned(),
+                label: "bad-app.bin".into(),
+            },
+            None,
+        );
+        assert!(matches!(axe.app_verified, Some(Err(_))));
+        assert!(!axe.has_ready_firmware());
+        assert!(!axe.can_flash());
+
+        // Valid ESP32-S3 app enables HTTP OTA flash
+        axe.set_file(
+            AxeFileSlot::App,
+            Document {
+                location: app_path.to_string_lossy().into_owned(),
+                label: "app.bin".into(),
+            },
+            None,
+        );
+        assert!(matches!(axe.app_verified, Some(Ok(_))));
+        assert!(axe.has_ready_firmware());
+        assert!(axe.can_flash());
+
+        // Clearing host disables HTTP OTA flash
+        axe.host.clear();
+        assert!(!axe.can_flash());
+        axe.host = "192.168.7.1".into();
+        assert!(axe.can_flash());
+
+        // Probe invalidation clears status and completion
+        axe.completed = true;
+        axe.status = "done".into();
+        axe.invalidate_probe();
+        assert!(!axe.completed);
+        assert!(axe.status.is_empty());
+
+        #[cfg(not(target_os = "android"))]
+        {
+            // Desktop USB Serial Merged mode requires merged binary + serial port
+            axe.method = AxeFlashMethod::UsbSerial;
+            axe.usb_mode = AxeUsbMode::Merged;
+            assert!(!axe.has_ready_firmware());
+            axe.set_file(
+                AxeFileSlot::Merged,
+                Document {
+                    location: merged_path.to_string_lossy().into_owned(),
+                    label: "merged.bin".into(),
+                },
+                None,
+            );
+            assert!(axe.has_ready_firmware());
+            assert!(!axe.can_flash()); // no port selected yet
+            axe.selected_port = "/dev/ttyACM0".into();
+            assert!(axe.can_flash());
+
+            // Preserve NVS 3-part mode requires bootloader + partition table + app
+            axe.usb_mode = AxeUsbMode::PreserveNvs;
+            assert!(!axe.has_ready_firmware());
+            axe.set_file(
+                AxeFileSlot::Bootloader,
+                Document {
+                    location: bl_path.to_string_lossy().into_owned(),
+                    label: "bootloader.bin".into(),
+                },
+                None,
+            );
+            assert!(!axe.has_ready_firmware());
+            axe.set_file(
+                AxeFileSlot::PartitionTable,
+                Document {
+                    location: pt_path.to_string_lossy().into_owned(),
+                    label: "partition-table.bin".into(),
+                },
+                None,
+            );
+            assert!(axe.has_ready_firmware());
+            assert!(axe.can_flash());
+        }
+
+        // Verify ESP32 release descending ordering
+        let mk_rel = |id: &str, ver: &str, ch: &str| Esp32Release {
+            id: id.into(),
+            version: ver.into(),
+            channel: ch.into(),
+            kind: "esp32-s3".into(),
+            chip: "esp32s3".into(),
+            boards: vec!["nerdqaxe-pp".into()],
+            app: Esp32Artifact {
+                url: "https://updates.unahash.com/una-axe/a.bin".into(),
+                sha256: "a".repeat(64),
+                size: 1024,
+            },
+            merged: Esp32Artifact {
+                url: "https://updates.unahash.com/una-axe/m.bin".into(),
+                sha256: "b".repeat(64),
+                size: 2048,
+            },
+            bootloader: None,
+            partition_table: None,
+        };
+        let mut rels = [
+            mk_rel("r1", "1.0.0-rc.1", "rc"),
+            mk_rel("r2", "1.1.0", "stable"),
+            mk_rel("r3", "1.0.0", "stable"),
+        ];
+        rels.sort_by(compare_esp32_releases_desc);
+        let versions: Vec<&str> = rels.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.1.0", "1.0.0", "1.0.0-rc.1"]);
     }
 }

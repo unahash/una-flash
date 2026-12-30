@@ -13,11 +13,11 @@ mod theme;
 mod views;
 mod worker;
 
-use app::{CatalogState, Flasher};
+use app::{AxeCatalogState, CatalogState, Flasher};
 use eframe::egui;
 use egui::{Align, Layout, Margin, Stroke, Vec2};
 use i18n::strings;
-use model::is_two_column_layout;
+use model::{is_two_column_layout, TargetFamily};
 #[cfg(not(target_os = "android"))]
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,21 +84,27 @@ impl eframe::App for Flasher {
         #[cfg(target_os = "android")]
         let busy_bg = false;
         if self.busy
+            || self.axe.busy
             || busy_bg
             || self.active_download.is_some()
+            || self.axe_download.is_some()
             || self.self_update_progress.is_some()
             || matches!(self.catalog_state, CatalogState::Loading)
+            || matches!(self.axe_catalog_state, AxeCatalogState::Loading)
             || self.copied_error_at.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(160));
         }
-        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
+        if (self.busy || self.axe.busy) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = s.status_wait_close.into();
         }
         let dialog_open = self.confirm || self.show_update_modal;
         #[cfg(not(target_os = "android"))]
-        let dialog_open = dialog_open || self.picker.is_some() || self.sd_picker.is_some();
+        let dialog_open = dialog_open
+            || self.picker.is_some()
+            || self.axe_picker.is_some()
+            || self.sd_picker.is_some();
         #[cfg(target_os = "android")]
         let dialog_open = dialog_open || self.show_backups;
 
@@ -153,7 +159,8 @@ impl eframe::App for Flasher {
             .show(ctx, |ui| {
                 let avail_w = ui.available_width();
                 let avail_h = ui.available_height();
-                ui.add_enabled_ui(!self.busy && !dialog_open, |ui| {
+                let ui_locked = self.busy || self.axe.busy || dialog_open;
+                ui.add_enabled_ui(!ui_locked, |ui| {
                     if is_two_column_layout(avail_w) {
                         let container_w = avail_w.min(WORKSPACE_MAX_WIDTH);
                         let pad_x = ((avail_w - container_w) * 0.5).max(0.0);
@@ -169,19 +176,40 @@ impl eframe::App for Flasher {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(left_w, card_h),
                                 Layout::top_down(Align::Min),
-                                |ui| self.card_firmware(ui, ctx, Some(card_h)),
+                                |ui| match self.target_family {
+                                    TargetFamily::AntminerZ15 => {
+                                        self.card_firmware(ui, ctx, Some(card_h))
+                                    }
+                                    TargetFamily::UnaAxe => {
+                                        self.card_axe_firmware(ui, ctx, Some(card_h))
+                                    }
+                                },
                             );
                             ui.allocate_ui_with_layout(
                                 Vec2::new(right_w, card_h),
                                 Layout::top_down(Align::Min),
-                                |ui| self.card_device(ui, ctx, Some(card_h)),
+                                |ui| match self.target_family {
+                                    TargetFamily::AntminerZ15 => {
+                                        self.card_device(ui, ctx, Some(card_h))
+                                    }
+                                    TargetFamily::UnaAxe => {
+                                        self.card_axe_device(ui, ctx, Some(card_h))
+                                    }
+                                },
                             );
                         });
                     } else {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            self.card_firmware(ui, ctx, None);
-                            ui.add_space(12.0);
-                            self.card_device(ui, ctx, None);
+                        egui::ScrollArea::vertical().show(ui, |ui| match self.target_family {
+                            TargetFamily::AntminerZ15 => {
+                                self.card_firmware(ui, ctx, None);
+                                ui.add_space(12.0);
+                                self.card_device(ui, ctx, None);
+                            }
+                            TargetFamily::UnaAxe => {
+                                self.card_axe_firmware(ui, ctx, None);
+                                ui.add_space(12.0);
+                                self.card_axe_device(ui, ctx, None);
+                            }
                         });
                     }
                 });
@@ -191,6 +219,9 @@ impl eframe::App for Flasher {
 
         #[cfg(not(target_os = "android"))]
         self.show_picker(ctx);
+
+        #[cfg(not(target_os = "android"))]
+        self.show_axe_picker(ctx);
 
         #[cfg(not(target_os = "android"))]
         self.show_sd_picker(ctx);

@@ -1,24 +1,33 @@
-use crate::app::{ActiveDownload, CatalogState, Event, Flasher};
+use crate::app::{
+    ActiveDownload, AxeCatalogState, AxeDownloadTarget, AxeDownloadedBundle, CatalogState, Event,
+    Flasher,
+};
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
 use crate::i18n::{stage_text, strings};
 #[cfg(target_os = "android")]
 use crate::mobile;
+#[cfg(not(target_os = "android"))]
+use crate::model::AxeFlashMethod;
+#[cfg(not(target_os = "android"))]
+use crate::model::AxeUsbMode;
+use crate::model::{stage_index, AxeFileSlot, Checked, Document, Operation};
 #[cfg(target_os = "android")]
-use crate::model::FileSlot;
-use crate::model::{stage_index, Checked, Document, Operation};
+use crate::model::{FileSlot, TargetFamily};
 use anyhow::{Context, Result};
 use eframe::egui;
 use serde_json::Value;
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 use una_flash_core::catalog::{
-    self, CatalogV1, CatalogV2, FlashReleaseEntry, FlashReleases, CURRENT_VERSION,
+    self, CatalogV1, CatalogV2, Esp32Release, FlashReleaseEntry, FlashReleases, CURRENT_VERSION,
 };
+use una_flash_core::esp32;
 
 impl Flasher {
     pub(crate) fn refresh_catalog(&mut self, ctx: &egui::Context) {
         self.catalog_state = CatalogState::Loading;
+        self.refresh_axe_catalog(ctx);
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -54,6 +63,371 @@ impl Flasher {
             let _ = tx.send(Event::CatalogLoaded(result));
             ctx.request_repaint();
         });
+    }
+
+    pub(crate) fn refresh_axe_catalog(&mut self, ctx: &egui::Context) {
+        self.axe_catalog_state = AxeCatalogState::Loading;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let origin = catalog::catalog_origin();
+            let result = catalog::fetch_esp32_catalog(&origin);
+            let _ = tx.send(Event::AxeCatalogLoaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn refresh_axe_ports(&mut self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = esp32::list_esp32_ports();
+            let _ = tx.send(Event::AxePortsLoaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_axe_download(
+        &mut self,
+        release: Esp32Release,
+        target: AxeDownloadTarget,
+        ctx: &egui::Context,
+    ) {
+        if self.axe_download.is_some() || self.axe.busy {
+            return;
+        }
+        let total_size = match target {
+            AxeDownloadTarget::App => release.app.size,
+            #[cfg(not(target_os = "android"))]
+            AxeDownloadTarget::Merged => release.merged.size,
+            #[cfg(not(target_os = "android"))]
+            AxeDownloadTarget::PreserveNvs => {
+                release.app.size
+                    + release.bootloader.as_ref().map_or(0, |a| a.size)
+                    + release.partition_table.as_ref().map_or(0, |a| a.size)
+            }
+        };
+        self.axe_download_error = None;
+        self.axe_download = Some(ActiveDownload {
+            id: release.id.clone(),
+            downloaded: 0,
+            total: total_size,
+        });
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let cache_dir = self.cache_dir();
+        let release_id = release.id.clone();
+
+        std::thread::spawn(move || {
+            let result = (|| -> Result<AxeDownloadedBundle> {
+                match target {
+                    AxeDownloadTarget::App => {
+                        let p_tx = tx.clone();
+                        let p_ctx = ctx.clone();
+                        let p_id = release_id.clone();
+                        let out = catalog::download_esp32_artifact(
+                            &release.app,
+                            &cache_dir,
+                            move |done, total| {
+                                let _ = p_tx.send(Event::AxeDownloadProgress {
+                                    id: p_id.clone(),
+                                    downloaded: done,
+                                    total,
+                                });
+                                p_ctx.request_repaint();
+                            },
+                        )?;
+                        Ok(AxeDownloadedBundle {
+                            app: Some((format!("una-axe-v{}-app.bin", release.version), out)),
+                            #[cfg(not(target_os = "android"))]
+                            merged: None,
+                            #[cfg(not(target_os = "android"))]
+                            bootloader: None,
+                            #[cfg(not(target_os = "android"))]
+                            partition_table: None,
+                        })
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    AxeDownloadTarget::Merged => {
+                        let p_tx = tx.clone();
+                        let p_ctx = ctx.clone();
+                        let p_id = release_id.clone();
+                        let out = catalog::download_esp32_artifact(
+                            &release.merged,
+                            &cache_dir,
+                            move |done, total| {
+                                let _ = p_tx.send(Event::AxeDownloadProgress {
+                                    id: p_id.clone(),
+                                    downloaded: done,
+                                    total,
+                                });
+                                p_ctx.request_repaint();
+                            },
+                        )?;
+                        Ok(AxeDownloadedBundle {
+                            app: None,
+                            merged: Some((format!("una-axe-v{}-merged.bin", release.version), out)),
+                            bootloader: None,
+                            partition_table: None,
+                        })
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    AxeDownloadTarget::PreserveNvs => {
+                        let bl_art = release
+                            .bootloader
+                            .as_ref()
+                            .context("Release is missing bootloader artifact")?;
+                        let pt_art = release
+                            .partition_table
+                            .as_ref()
+                            .context("Release is missing partitionTable artifact")?;
+                        let mut base_done = 0u64;
+
+                        let bl_out = {
+                            let p_tx = tx.clone();
+                            let p_ctx = ctx.clone();
+                            let p_id = release_id.clone();
+                            let out = catalog::download_esp32_artifact(
+                                bl_art,
+                                &cache_dir,
+                                move |done, _| {
+                                    let _ = p_tx.send(Event::AxeDownloadProgress {
+                                        id: p_id.clone(),
+                                        downloaded: base_done + done,
+                                        total: total_size,
+                                    });
+                                    p_ctx.request_repaint();
+                                },
+                            )?;
+                            base_done += bl_art.size;
+                            out
+                        };
+                        let pt_out = {
+                            let p_tx = tx.clone();
+                            let p_ctx = ctx.clone();
+                            let p_id = release_id.clone();
+                            let out = catalog::download_esp32_artifact(
+                                pt_art,
+                                &cache_dir,
+                                move |done, _| {
+                                    let _ = p_tx.send(Event::AxeDownloadProgress {
+                                        id: p_id.clone(),
+                                        downloaded: base_done + done,
+                                        total: total_size,
+                                    });
+                                    p_ctx.request_repaint();
+                                },
+                            )?;
+                            base_done += pt_art.size;
+                            out
+                        };
+                        let app_out = {
+                            let p_tx = tx.clone();
+                            let p_ctx = ctx.clone();
+                            let p_id = release_id.clone();
+                            catalog::download_esp32_artifact(
+                                &release.app,
+                                &cache_dir,
+                                move |done, _| {
+                                    let _ = p_tx.send(Event::AxeDownloadProgress {
+                                        id: p_id.clone(),
+                                        downloaded: base_done + done,
+                                        total: total_size,
+                                    });
+                                    p_ctx.request_repaint();
+                                },
+                            )?
+                        };
+                        Ok(AxeDownloadedBundle {
+                            app: Some((format!("una-axe-v{}-app.bin", release.version), app_out)),
+                            merged: None,
+                            bootloader: Some((
+                                format!("una-axe-v{}-bootloader.bin", release.version),
+                                bl_out,
+                            )),
+                            partition_table: Some((
+                                format!("una-axe-v{}-partition-table.bin", release.version),
+                                pt_out,
+                            )),
+                        })
+                    }
+                }
+            })();
+
+            let _ = tx.send(Event::AxeDownloadDone {
+                release_id,
+                target,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_axe_probe(&mut self, ctx: &egui::Context) {
+        if self.axe.busy {
+            return;
+        }
+        let s = strings(self.lang);
+        let host = self.axe.host.trim().to_owned();
+        if host.is_empty() {
+            return;
+        }
+        self.axe.busy = true;
+        self.axe.error = false;
+        self.axe.completed = false;
+        self.axe.progress = None;
+        self.axe.status = s.axe_probing.into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = esp32::probe_axe_device(&host);
+            let _ = tx.send(Event::AxeProbeDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn start_axe_bootloader(&mut self, ctx: &egui::Context) {
+        if self.axe.busy {
+            return;
+        }
+        let host = self.axe.host.trim().to_owned();
+        if host.is_empty() {
+            return;
+        }
+        self.axe.busy = true;
+        self.axe.error = false;
+        self.axe.completed = false;
+        self.axe.progress = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = esp32::enter_axe_bootloader(&host);
+            let _ = tx.send(Event::AxeBootloaderDone(res));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn start_axe_ota(&mut self, ctx: &egui::Context) {
+        if !self.axe.can_flash() {
+            return;
+        }
+        let s = strings(self.lang);
+        let host = self.axe.host.trim().to_owned();
+        let location = self.axe.app_file.location.trim().to_owned();
+        let expected_sha = self
+            .axe
+            .app_verified
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|v| v.sha256.clone());
+
+        self.axe.busy = true;
+        self.axe.error = false;
+        self.axe.completed = false;
+        self.axe.status = s.axe_flashing_ota.into();
+        self.axe.progress = Some(("HTTP OTA".into(), 0, 1));
+        self.push_log(format!("UNA Axe OTA -> {host}"));
+
+        #[cfg(target_os = "android")]
+        let mobile = {
+            let _ = self.mobile.busy(true);
+            self.mobile.clone()
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let p_tx = tx.clone();
+            let p_ctx = ctx.clone();
+            let run_ota = |app_path: &std::path::Path| {
+                esp32::ota_flash_axe_device(
+                    &host,
+                    app_path,
+                    expected_sha.as_deref(),
+                    move |done, total| {
+                        let _ = p_tx.send(Event::AxeFlashProgress {
+                            stage: "HTTP OTA".into(),
+                            done,
+                            total,
+                        });
+                        p_ctx.request_repaint();
+                    },
+                )
+            };
+            #[cfg(target_os = "android")]
+            let result = mobile
+                .copy_axe_document(&location)
+                .and_then(|(_tmp_guard, app_path)| run_ota(&app_path));
+            #[cfg(not(target_os = "android"))]
+            let result = run_ota(std::path::Path::new(&location));
+            let _ = tx.send(Event::AxeOtaDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn start_axe_usb(&mut self, ctx: &egui::Context) {
+        if !self.axe.can_flash() {
+            return;
+        }
+        let s = strings(self.lang);
+        let port = self.axe.selected_port.trim().to_owned();
+        let baud = self.axe.baud;
+        let plan = match self.axe.usb_mode {
+            AxeUsbMode::Merged => esp32::UsbFlashPlan::Merged {
+                merged_path: PathBuf::from(self.axe.merged_file.location.trim()),
+                expected_sha256: self
+                    .axe
+                    .merged_verified
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|v| v.sha256.clone()),
+            },
+            AxeUsbMode::PreserveNvs => esp32::UsbFlashPlan::PreserveNvs {
+                bootloader_path: PathBuf::from(self.axe.bootloader_file.location.trim()),
+                partition_table_path: PathBuf::from(self.axe.partition_table_file.location.trim()),
+                app_path: PathBuf::from(self.axe.app_file.location.trim()),
+                expected_app_sha256: self
+                    .axe
+                    .app_verified
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|v| v.sha256.clone()),
+            },
+        };
+
+        self.axe.busy = true;
+        self.axe.error = false;
+        self.axe.completed = false;
+        self.axe.status = s.axe_flashing_usb.into();
+        self.axe.progress = Some(("USB Serial".into(), 0, 1));
+        self.push_log(format!("UNA Axe USB -> {port} @ {baud}"));
+
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let p_tx = tx.clone();
+            let p_ctx = ctx.clone();
+            let result =
+                esp32::serial_flash_esp32s3(&port, baud, &plan, move |stage, done, total| {
+                    let _ = p_tx.send(Event::AxeFlashProgress {
+                        stage: stage.to_owned(),
+                        done,
+                        total,
+                    });
+                    p_ctx.request_repaint();
+                });
+            let _ = tx.send(Event::AxeUsbDone(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn push_log(&mut self, message: String) {
+        if self.log.len() >= 120 {
+            self.log.pop_front();
+        }
+        self.log.push_back(message);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -268,7 +642,6 @@ impl Flasher {
     }
 
     pub(crate) fn poll(&mut self) {
-        #[cfg(not(target_os = "android"))]
         let s = strings(self.lang);
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -388,11 +761,213 @@ impl Flasher {
                         }
                     }
                 }
+                Event::AxeCatalogLoaded(result) => match result {
+                    Ok(cat) => {
+                        self.axe_catalog_state = AxeCatalogState::Ready(cat);
+                    }
+                    Err(err) => {
+                        self.axe_catalog_state = AxeCatalogState::Offline(format!("{err:#}"));
+                    }
+                },
+                #[cfg(not(target_os = "android"))]
+                Event::AxePortsLoaded(result) => match result {
+                    Ok(ports) => {
+                        let still_present = !self.axe.selected_port.is_empty()
+                            && ports.iter().any(|p| p.port == self.axe.selected_port);
+                        if !still_present {
+                            self.axe.selected_port =
+                                ports.first().map(|p| p.port.clone()).unwrap_or_default();
+                        }
+                        self.axe_ports = ports;
+                    }
+                    Err(err) => {
+                        self.axe.status = format!("{err:#}");
+                        self.axe.error = true;
+                    }
+                },
+                Event::AxeProbeDone(result) => {
+                    self.axe.busy = false;
+                    match result {
+                        Ok(info) => {
+                            let label = info
+                                .board_model
+                                .as_deref()
+                                .or(info.hostname.as_deref())
+                                .unwrap_or("UNA Axe");
+                            let ver = info.version.as_deref().unwrap_or("unknown");
+                            self.push_log(format!("UNA Axe detected: {label} ({ver})"));
+                            self.axe.probed_device = Some(info);
+                            self.axe.error = false;
+                            self.axe.status.clear();
+                        }
+                        Err(err) => {
+                            self.axe.probed_device = None;
+                            self.axe.error = true;
+                            self.axe.status = format!("{err:#}");
+                            self.push_log(format!("UNA Axe probe failed: {err:#}"));
+                        }
+                    }
+                }
+                Event::AxeBootloaderDone(result) => {
+                    self.axe.busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.axe.error = false;
+                            self.axe.completed = true;
+                            self.axe.status = s.axe_bootloader_sent.into();
+                            self.push_log(s.axe_bootloader_sent.into());
+                        }
+                        Err(err) => {
+                            self.axe.error = true;
+                            self.axe.status = format!("{err:#}");
+                            self.push_log(format!("Bootloader request failed: {err:#}"));
+                        }
+                    }
+                }
+                Event::AxeDownloadProgress {
+                    id,
+                    downloaded,
+                    total,
+                } => {
+                    if let Some(active) = &mut self.axe_download {
+                        if active.id == id {
+                            active.downloaded = downloaded;
+                            active.total = total;
+                        }
+                    }
+                }
+                Event::AxeDownloadDone {
+                    release_id,
+                    target,
+                    result,
+                } => {
+                    self.axe_download = None;
+                    match result {
+                        Ok(bundle) => {
+                            self.axe_download_error = None;
+                            if let Some((label, out)) = bundle.app {
+                                self.axe.set_file(
+                                    AxeFileSlot::App,
+                                    Document {
+                                        location: out.path.to_string_lossy().into_owned(),
+                                        label,
+                                    },
+                                    Some(&out.sha256),
+                                );
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            if let Some((label, out)) = bundle.merged {
+                                self.axe.set_file(
+                                    AxeFileSlot::Merged,
+                                    Document {
+                                        location: out.path.to_string_lossy().into_owned(),
+                                        label,
+                                    },
+                                    Some(&out.sha256),
+                                );
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            if let Some((label, out)) = bundle.bootloader {
+                                self.axe.set_file(
+                                    AxeFileSlot::Bootloader,
+                                    Document {
+                                        location: out.path.to_string_lossy().into_owned(),
+                                        label,
+                                    },
+                                    Some(&out.sha256),
+                                );
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            if let Some((label, out)) = bundle.partition_table {
+                                self.axe.set_file(
+                                    AxeFileSlot::PartitionTable,
+                                    Document {
+                                        location: out.path.to_string_lossy().into_owned(),
+                                        label,
+                                    },
+                                    Some(&out.sha256),
+                                );
+                            }
+                            self.axe.selected_release_id = Some(release_id);
+                            match target {
+                                AxeDownloadTarget::App => {
+                                    self.axe.method = AxeFlashMethod::HttpOta;
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                AxeDownloadTarget::Merged => {
+                                    self.axe.method = AxeFlashMethod::UsbSerial;
+                                    self.axe.usb_mode = AxeUsbMode::Merged;
+                                }
+                                #[cfg(not(target_os = "android"))]
+                                AxeDownloadTarget::PreserveNvs => {
+                                    self.axe.method = AxeFlashMethod::UsbSerial;
+                                    self.axe.usb_mode = AxeUsbMode::PreserveNvs;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.axe_download_error = Some(format!("{err:#}"));
+                        }
+                    }
+                }
+                Event::AxeFlashProgress { stage, done, total } => {
+                    self.axe.progress = Some((stage, done, total));
+                }
+                Event::AxeOtaDone(result) => {
+                    self.axe.busy = false;
+                    self.axe.progress = None;
+                    #[cfg(target_os = "android")]
+                    let _ = self.mobile.busy(false);
+                    match result {
+                        Ok(report) => {
+                            self.axe.error = false;
+                            self.axe.completed = true;
+                            self.axe.probed_device = Some(report.device);
+                            self.axe.status = s.axe_ota_done.into();
+                            self.push_log(format!(
+                                "UNA Axe OTA OK ({} bytes, HTTP {})",
+                                report.bytes_sent, report.http_status
+                            ));
+                        }
+                        Err(err) => {
+                            self.axe.error = true;
+                            self.axe.completed = false;
+                            self.axe.status = format!("{err:#}");
+                            self.push_log(format!("UNA Axe OTA failed: {err:#}"));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                Event::AxeUsbDone(result) => {
+                    self.axe.busy = false;
+                    self.axe.progress = None;
+                    match result {
+                        Ok(report) => {
+                            self.axe.error = false;
+                            self.axe.completed = true;
+                            self.axe.status = s.axe_usb_done.into();
+                            self.push_log(format!(
+                                "UNA Axe USB OK on {} ({}, {} bytes)",
+                                report.port, report.mode, report.bytes_written
+                            ));
+                        }
+                        Err(err) => {
+                            self.axe.error = true;
+                            self.axe.completed = false;
+                            self.axe.status = format!("{err:#}");
+                            self.push_log(format!("UNA Axe USB failed: {err:#}"));
+                        }
+                    }
+                }
             }
         }
         #[cfg(target_os = "android")]
         for event in mobile::events() {
             match event {
+                mobile::Event::Text(6, value) if !self.axe.busy => {
+                    self.axe.host = value;
+                    self.axe.invalidate_probe();
+                }
                 mobile::Event::Text(id, value) if !self.busy => {
                     match id {
                         0 => self.form.host = value,
@@ -407,6 +982,12 @@ impl Flasher {
                         _ => continue,
                     }
                     self.invalidate();
+                }
+                mobile::Event::Document(FileSlot::Firmware, document)
+                    if self.target_family == TargetFamily::UnaAxe && !self.axe.busy =>
+                {
+                    self.axe.selected_release_id = None;
+                    self.axe.set_file(AxeFileSlot::App, document, None);
                 }
                 mobile::Event::Document(slot, document) if !self.busy => {
                     *self.form.file_mut(slot) = document;

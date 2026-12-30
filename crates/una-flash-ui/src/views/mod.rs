@@ -1,3 +1,4 @@
+mod axe;
 mod catalog;
 mod device;
 mod firmware;

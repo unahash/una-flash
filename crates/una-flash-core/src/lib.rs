@@ -1,6 +1,7 @@
 //! Shared authenticated firmware installation workflow for UNA Flash.
 pub mod backup;
 pub mod catalog;
+pub mod esp32;
 pub mod release;
 pub mod signing;
 mod ssh;

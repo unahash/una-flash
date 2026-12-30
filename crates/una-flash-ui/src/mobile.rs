@@ -293,6 +293,33 @@ impl Mobile {
         })
     }
 
+    pub fn copy_axe_document(
+        &self,
+        location: &str,
+    ) -> Result<(Option<tempfile::TempDir>, PathBuf)> {
+        if location.starts_with("content://") {
+            let imports = self.cache.join("una-flash-input");
+            fs::create_dir_all(&imports)?;
+            let tmp = tempfile::Builder::new()
+                .prefix("axe-")
+                .tempdir_in(&imports)?;
+            let dst = tmp.path().join("una-axe-app.bin");
+            self.copy(
+                location,
+                &dst,
+                una_flash_core::esp32::MAX_ESP32_APP_BYTES as i64,
+            )?;
+            Ok((Some(tmp), dst))
+        } else {
+            let local = PathBuf::from(location);
+            ensure!(
+                local.is_file() && local.starts_with(&self.cache),
+                "Select a firmware file in the system picker or download a release from the catalog."
+            );
+            Ok((None, local))
+        }
+    }
+
     pub fn run(
         &self,
         op: Operation,

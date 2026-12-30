@@ -5,13 +5,19 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use una_flash_core::{
     catalog::{
         catalog_origin, channel_rank, check_self_update, current_platform, default_cache_dir,
-        download_manual_nand_release, download_verified_detailed, fetch_catalog,
-        fetch_flash_releases, fetch_manual_nand_catalog, CURRENT_VERSION,
+        download_esp32_artifact, download_manual_nand_release, download_verified_detailed,
+        fetch_catalog, fetch_esp32_catalog, fetch_flash_releases, fetch_manual_nand_catalog,
+        CURRENT_VERSION,
+    },
+    esp32::{
+        enter_axe_bootloader, list_esp32_ports, ota_flash_axe_device, probe_axe_device,
+        serial_flash_esp32s3, verify_esp32s3_image, Esp32ImageKind, UsbFlashPlan,
+        DEFAULT_SERIAL_BAUD,
     },
     execute,
     release::{
@@ -24,7 +30,7 @@ use una_flash_core::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Install a UNA Z15/Z15e/Z15j NAND release over authenticated SSH or prepare an SD card"
+    about = "Install UNA OS (Antminer Z15 over SSH/SD) or UNA Axe (ESP32-S3 over HTTP OTA/USB-C)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -107,6 +113,111 @@ enum Command {
         /// Allow an unsigned local test archive without manifest.json + manifest.sig (unsafe).
         #[arg(long, default_value_t = false)]
         allow_unsigned_local: bool,
+    },
+    /// Manage and flash UNA Axe (ESP32-S3 / Bitaxe / NerdQAxe++) devices via HTTP OTA or USB-C serial.
+    Axe {
+        #[command(subcommand)]
+        action: AxeCommand,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AxeDownloadVariant {
+    App,
+    Merged,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AxeVerifyKind {
+    App,
+    Merged,
+    Bootloader,
+    PartitionTable,
+}
+
+impl From<AxeVerifyKind> for Esp32ImageKind {
+    fn from(value: AxeVerifyKind) -> Self {
+        match value {
+            AxeVerifyKind::App => Self::App,
+            AxeVerifyKind::Merged => Self::Merged,
+            AxeVerifyKind::Bootloader => Self::Bootloader,
+            AxeVerifyKind::PartitionTable => Self::PartitionTable,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AxeCommand {
+    /// List detected desktop serial ports (highlighting likely ESP32-S3 USB-C adapters).
+    Ports,
+    /// Probe a Bitaxe / NerdQAxe++ / UNA Axe device via GET /api/system/info.
+    Info {
+        #[arg(long)]
+        host: String,
+    },
+    /// Reboot an Axe device into ESP32-S3 USB ROM bootloader mode via POST /api/v1/bootloader.
+    Bootloader {
+        #[arg(long)]
+        host: String,
+    },
+    /// Fetch and strictly verify the signed /releases/una-axe.json catalog.
+    Catalog {
+        #[arg(long)]
+        origin: Option<String>,
+    },
+    /// Download and SHA-256 verify UNA Axe release binaries into the local cache.
+    Download {
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        channel: Option<String>,
+        #[arg(long)]
+        release_id: Option<String>,
+        #[arg(long, value_enum, default_value_t = AxeDownloadVariant::App)]
+        variant: AxeDownloadVariant,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+    /// Offline validation of an ESP32-S3 binary header, partition table, and optional SHA-256.
+    Verify {
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long, value_enum, default_value_t = AxeVerifyKind::App)]
+        kind: AxeVerifyKind,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Verify and flash an ESP32-S3 app binary over HTTP POST /api/system/OTA.
+    Ota {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+    /// Verify and flash ESP32-S3 firmware over USB-C serial (Full Merged or NVS-Preserving 3-part).
+    Usb {
+        #[arg(long)]
+        port: String,
+        #[arg(long, default_value_t = DEFAULT_SERIAL_BAUD)]
+        baud: u32,
+        /// Full merged 16 MiB flash image written at 0x0 (resets NVS/settings).
+        #[arg(long)]
+        merged: Option<PathBuf>,
+        /// Application image written at 0x20000 (requires --bootloader and --partition-table).
+        #[arg(long)]
+        app: Option<PathBuf>,
+        /// Bootloader image written at 0x0 (for NVS-preserving 3-part flash).
+        #[arg(long)]
+        bootloader: Option<PathBuf>,
+        /// Partition table image written at 0x8000 (for NVS-preserving 3-part flash).
+        #[arg(long)]
+        partition_table: Option<PathBuf>,
+        /// Optional expected SHA-256 for --merged (in merged mode) or --app (in 3-part mode).
+        #[arg(long)]
+        sha256: Option<String>,
     },
 }
 
@@ -331,7 +442,205 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string(&out)?);
             Ok(())
         }
+        Command::Axe { action } => run_axe(action),
         action => run_device(action),
+    }
+}
+
+fn run_axe(action: AxeCommand) -> Result<()> {
+    match action {
+        AxeCommand::Ports => {
+            let ports = list_esp32_ports()?;
+            println!("{}", serde_json::to_string(&ports)?);
+            Ok(())
+        }
+        AxeCommand::Info { host } => {
+            let info = probe_axe_device(&host)?;
+            println!("{}", serde_json::to_string(&info)?);
+            Ok(())
+        }
+        AxeCommand::Bootloader { host } => {
+            enter_axe_bootloader(&host)?;
+            let out = json!({
+                "ok": true,
+                "host": host,
+                "action": "bootloader",
+            });
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(())
+        }
+        AxeCommand::Catalog { origin } => {
+            let origin = resolve_origin(origin);
+            let catalog = fetch_esp32_catalog(&origin)?;
+            let out = json!({
+                "origin": origin,
+                "catalog": catalog,
+            });
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(())
+        }
+        AxeCommand::Download {
+            origin,
+            channel,
+            release_id,
+            variant,
+            cache_dir,
+        } => {
+            let origin = resolve_origin(origin);
+            let dir = cache_dir.unwrap_or_else(default_cache_dir);
+            let catalog = fetch_esp32_catalog(&origin)?;
+            let mut candidates: Vec<_> = catalog
+                .releases
+                .iter()
+                .filter(|r| {
+                    release_id.as_deref().is_none_or(|id| r.id == id)
+                        && channel
+                            .as_deref()
+                            .is_none_or(|ch| r.channel.eq_ignore_ascii_case(ch))
+                })
+                .collect();
+            if channel.is_none() && release_id.is_none() {
+                candidates.sort_by_key(|r| channel_rank(&r.channel));
+            }
+            let release = candidates
+                .first()
+                .context("No matching UNA Axe release found in una-axe.json")?;
+
+            let download_one = |name: &str, art: &una_flash_core::catalog::Esp32Artifact| {
+                let mut last_pct: Option<u64> = None;
+                download_esp32_artifact(art, &dir, |done, total| {
+                    let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                    if last_pct != Some(pct) {
+                        last_pct = Some(pct);
+                        eprintln!("downloading {name} {done}/{total} ({pct}%)");
+                    }
+                })
+            };
+
+            let out = match variant {
+                AxeDownloadVariant::App => {
+                    let outcome = download_one("app", &release.app)?;
+                    json!({
+                        "source": "una-axe",
+                        "id": release.id,
+                        "version": release.version,
+                        "channel": release.channel,
+                        "variant": "app",
+                        "url": release.app.url,
+                        "path": outcome.path,
+                        "sha256": outcome.sha256,
+                        "size": outcome.size,
+                        "cached": outcome.cached,
+                    })
+                }
+                AxeDownloadVariant::Merged => {
+                    let outcome = download_one("merged", &release.merged)?;
+                    json!({
+                        "source": "una-axe",
+                        "id": release.id,
+                        "version": release.version,
+                        "channel": release.channel,
+                        "variant": "merged",
+                        "url": release.merged.url,
+                        "path": outcome.path,
+                        "sha256": outcome.sha256,
+                        "size": outcome.size,
+                        "cached": outcome.cached,
+                    })
+                }
+                AxeDownloadVariant::All => {
+                    let app = download_one("app", &release.app)?;
+                    let merged = download_one("merged", &release.merged)?;
+                    let bootloader = match &release.bootloader {
+                        Some(art) => Some(download_one("bootloader", art)?),
+                        None => None,
+                    };
+                    let partition_table = match &release.partition_table {
+                        Some(art) => Some(download_one("partition-table", art)?),
+                        None => None,
+                    };
+                    json!({
+                        "source": "una-axe",
+                        "id": release.id,
+                        "version": release.version,
+                        "channel": release.channel,
+                        "variant": "all",
+                        "app": app,
+                        "merged": merged,
+                        "bootloader": bootloader,
+                        "partition_table": partition_table,
+                    })
+                }
+            };
+            println!("{}", serde_json::to_string(&out)?);
+            Ok(())
+        }
+        AxeCommand::Verify {
+            image,
+            kind,
+            sha256,
+        } => {
+            let verified = verify_esp32s3_image(&image, kind.into(), sha256.as_deref())?;
+            println!("{}", serde_json::to_string(&verified)?);
+            Ok(())
+        }
+        AxeCommand::Ota {
+            host,
+            image,
+            sha256,
+        } => {
+            let mut last_pct: Option<u64> = None;
+            let report = ota_flash_axe_device(&host, &image, sha256.as_deref(), |done, total| {
+                let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                if last_pct != Some(pct) {
+                    last_pct = Some(pct);
+                    eprintln!("ota {done}/{total} ({pct}%)");
+                }
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        AxeCommand::Usb {
+            port,
+            baud,
+            merged,
+            app,
+            bootloader,
+            partition_table,
+            sha256,
+        } => {
+            let plan = match (merged, app, bootloader, partition_table) {
+                (Some(merged_path), None, None, None) => UsbFlashPlan::Merged {
+                    merged_path,
+                    expected_sha256: sha256,
+                },
+                (None, Some(app_path), Some(bootloader_path), Some(partition_table_path)) => {
+                    UsbFlashPlan::PreserveNvs {
+                        bootloader_path,
+                        partition_table_path,
+                        app_path,
+                        expected_app_sha256: sha256,
+                    }
+                }
+                _ => {
+                    bail!(
+                        "Specify either --merged <merged.bin> OR all three of --app <app.bin> --bootloader <bl.bin> --partition-table <pt.bin>"
+                    );
+                }
+            };
+            let mut last_stage = String::new();
+            let mut last_pct: Option<u64> = None;
+            let report = serial_flash_esp32s3(&port, baud, &plan, |stage, done, total| {
+                let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                if last_stage != stage || last_pct != Some(pct) {
+                    last_stage = stage.to_owned();
+                    last_pct = Some(pct);
+                    eprintln!("{stage} {done}/{total} ({pct}%)");
+                }
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
     }
 }
 

@@ -4,8 +4,12 @@ use crate::i18n::Lang;
 #[cfg(target_os = "android")]
 use crate::mobile;
 #[cfg(not(target_os = "android"))]
+use crate::model::AxeFileSlot;
+#[cfg(not(target_os = "android"))]
 use crate::model::FileSlot;
-use crate::model::{is_valid_sha256, ChannelFilter, Checked, Form, Operation, SourceMode};
+use crate::model::{
+    is_valid_sha256, AxeState, ChannelFilter, Checked, Form, Operation, SourceMode, TargetFamily,
+};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -14,8 +18,34 @@ use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(not(target_os = "android"))]
 use una_flash_core::catalog;
 use una_flash_core::catalog::{
-    CatalogV1, CatalogV2, DownloadOutcome, FlashReleases, SelfUpdateInfo,
+    CatalogV1, CatalogV2, DownloadOutcome, Esp32Catalog, FlashReleases, SelfUpdateInfo,
 };
+use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport, AxeUsbReport, SerialPortInfo};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AxeDownloadTarget {
+    App,
+    #[cfg(not(target_os = "android"))]
+    Merged,
+    #[cfg(not(target_os = "android"))]
+    PreserveNvs,
+}
+
+pub(crate) struct AxeDownloadedBundle {
+    pub(crate) app: Option<(String, DownloadOutcome)>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) merged: Option<(String, DownloadOutcome)>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) bootloader: Option<(String, DownloadOutcome)>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) partition_table: Option<(String, DownloadOutcome)>,
+}
+
+pub(crate) enum AxeCatalogState {
+    Loading,
+    Ready(Esp32Catalog),
+    Offline(String),
+}
 
 pub(crate) enum Event {
     Progress(String),
@@ -42,6 +72,29 @@ pub(crate) enum Event {
         total: u64,
     },
     SelfUpdateDone(Result<DownloadOutcome>),
+    AxeCatalogLoaded(Result<Esp32Catalog>),
+    #[cfg(not(target_os = "android"))]
+    AxePortsLoaded(Result<Vec<SerialPortInfo>>),
+    AxeProbeDone(Result<AxeDeviceInfo>),
+    AxeBootloaderDone(Result<()>),
+    AxeDownloadProgress {
+        id: String,
+        downloaded: u64,
+        total: u64,
+    },
+    AxeDownloadDone {
+        release_id: String,
+        target: AxeDownloadTarget,
+        result: Result<AxeDownloadedBundle>,
+    },
+    AxeFlashProgress {
+        stage: String,
+        done: u64,
+        total: u64,
+    },
+    AxeOtaDone(Result<AxeOtaReport>),
+    #[cfg(not(target_os = "android"))]
+    AxeUsbDone(Result<AxeUsbReport>),
 }
 
 pub(crate) enum CatalogState {
@@ -58,7 +111,16 @@ pub(crate) struct ActiveDownload {
 
 pub(crate) struct Flasher {
     pub(crate) lang: Lang,
+    pub(crate) target_family: TargetFamily,
     pub(crate) form: Form,
+    pub(crate) axe: AxeState,
+    pub(crate) axe_catalog_state: AxeCatalogState,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) axe_ports: Vec<SerialPortInfo>,
+    pub(crate) axe_download: Option<ActiveDownload>,
+    pub(crate) axe_download_error: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) axe_picker: Option<(AxeFileSlot, desktop::Picker)>,
     pub(crate) tx: Sender<Event>,
     pub(crate) rx: Receiver<Event>,
     pub(crate) busy: bool,
@@ -115,10 +177,19 @@ impl Flasher {
         mobile::register(cc.egui_ctx.clone());
         let mut app = Self {
             lang: Lang::detect_system(),
+            target_family: TargetFamily::AntminerZ15,
             #[cfg(not(target_os = "android"))]
             form: Form::default(),
             #[cfg(target_os = "android")]
             form: mobile.load(),
+            axe: AxeState::default(),
+            axe_catalog_state: AxeCatalogState::Loading,
+            #[cfg(not(target_os = "android"))]
+            axe_ports: Vec::new(),
+            axe_download: None,
+            axe_download_error: None,
+            #[cfg(not(target_os = "android"))]
+            axe_picker: None,
             tx,
             rx,
             busy: false,
@@ -163,6 +234,8 @@ impl Flasher {
             show_backups: false,
         };
         app.refresh_catalog(&cc.egui_ctx);
+        #[cfg(not(target_os = "android"))]
+        app.refresh_axe_ports(&cc.egui_ctx);
         app
     }
 

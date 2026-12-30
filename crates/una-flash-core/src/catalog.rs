@@ -18,6 +18,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const CATALOG_PATH: &str = "/releases/catalog-v2.json";
 const CATALOG_V1_PATH: &str = "/releases/catalog-v1.json";
+pub const UNA_AXE_CATALOG_PATH: &str = "/releases/una-axe.json";
 const UNAFLASH_PATH: &str = "/unaflash.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +78,46 @@ impl CatalogV1 {
             releases,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Esp32Model {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Esp32Artifact {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Esp32Release {
+    pub id: String,
+    pub version: String,
+    pub channel: String,
+    pub kind: String,
+    pub chip: String,
+    #[serde(default)]
+    pub boards: Vec<String>,
+    pub app: Esp32Artifact,
+    pub merged: Esp32Artifact,
+    #[serde(default)]
+    pub bootloader: Option<Esp32Artifact>,
+    #[serde(rename = "partitionTable", default)]
+    pub partition_table: Option<Esp32Artifact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Esp32Catalog {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub models: Vec<Esp32Model>,
+    #[serde(default)]
+    pub releases: Vec<Esp32Release>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,7 +509,7 @@ pub fn check_self_update(
     }
 }
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
         #[allow(deprecated)]
@@ -674,6 +715,118 @@ fn validate_catalog_v1(catalog: &CatalogV1, allow_loopback: bool) -> Result<()> 
         validate_download_url(&release.url, false, allow_loopback)?;
     }
     Ok(())
+}
+
+fn validate_esp32_artifact(
+    artifact: &Esp32Artifact,
+    max_bytes: u64,
+    label: &str,
+    release_id: &str,
+    allow_loopback: bool,
+) -> Result<()> {
+    ensure!(
+        is_lowercase_sha256(&artifact.sha256),
+        "Invalid SHA-256 in UNA Axe release {release_id} ({label})"
+    );
+    ensure!(
+        artifact.size > 0 && artifact.size <= max_bytes,
+        "Invalid size {} in UNA Axe release {release_id} ({label}, max {max_bytes})",
+        artifact.size
+    );
+    validate_download_url(&artifact.url, false, allow_loopback)?;
+    Ok(())
+}
+
+fn validate_esp32_catalog(catalog: &Esp32Catalog, allow_loopback: bool) -> Result<()> {
+    ensure!(
+        catalog.schema_version == 1,
+        "Unsupported una-axe catalog schemaVersion {} (expected 1)",
+        catalog.schema_version
+    );
+    for release in &catalog.releases {
+        ensure!(
+            release.kind == "esp32-s3",
+            "Unsupported UNA Axe release kind '{}' in {} (expected 'esp32-s3')",
+            release.kind,
+            release.id
+        );
+        ensure!(
+            release.chip == "esp32s3",
+            "Unsupported UNA Axe chip '{}' in {} (expected 'esp32s3')",
+            release.chip,
+            release.id
+        );
+        validate_esp32_artifact(
+            &release.app,
+            crate::esp32::MAX_ESP32_APP_BYTES,
+            "app",
+            &release.id,
+            allow_loopback,
+        )?;
+        validate_esp32_artifact(
+            &release.merged,
+            crate::esp32::MAX_ESP32_MERGED_BYTES,
+            "merged",
+            &release.id,
+            allow_loopback,
+        )?;
+        if let Some(ref bl) = release.bootloader {
+            validate_esp32_artifact(
+                bl,
+                crate::esp32::MAX_ESP32_BOOTLOADER_BYTES,
+                "bootloader",
+                &release.id,
+                allow_loopback,
+            )?;
+        }
+        if let Some(ref pt) = release.partition_table {
+            validate_esp32_artifact(
+                pt,
+                crate::esp32::MAX_ESP32_PARTITION_TABLE_BYTES,
+                "partitionTable",
+                &release.id,
+                allow_loopback,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn fetch_esp32_catalog(origin: &str) -> Result<Esp32Catalog> {
+    let key = crate::signing::release_catalog_verifying_key()?;
+    fetch_esp32_catalog_with_key(origin, &key)
+}
+
+pub fn fetch_esp32_catalog_with_key(
+    origin: &str,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+) -> Result<Esp32Catalog> {
+    let (base, allow_loopback) = validate_origin(origin)?;
+    let url = base
+        .join(UNA_AXE_CATALOG_PATH)
+        .context("Failed building una-axe catalog URL")?;
+    let bytes = fetch_bounded(&url, MAX_CATALOG_BYTES, Duration::from_secs(30))?;
+    let verified =
+        crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
+            .context("una-axe.json failed Ed25519 signature verification")?;
+    let catalog: Esp32Catalog =
+        serde_json::from_slice(&verified).context("Failed parsing una-axe.json")?;
+    validate_esp32_catalog(&catalog, allow_loopback)?;
+    Ok(catalog)
+}
+
+pub fn download_esp32_artifact(
+    artifact: &Esp32Artifact,
+    cache_dir: &Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<DownloadOutcome> {
+    download_verified_detailed(
+        &artifact.url,
+        &artifact.sha256,
+        artifact.size,
+        cache_dir,
+        progress,
+    )
 }
 
 pub fn fetch_manual_nand_catalog(origin: &str) -> Result<CatalogV1> {
@@ -1400,6 +1553,141 @@ mod tests {
         assert!(!outcome.cached);
         assert_eq!(outcome.sha256, sha);
         assert_eq!(fs::read(&outcome.path).unwrap(), payload);
+
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mock_http_fetch_esp32_catalog_verify_and_download_bin() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[33u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let app_payload = b"ESP32-S3 UNA Axe app fixture".to_vec();
+        let app_sha = hex::encode(Sha256::digest(&app_payload));
+        let merged_sha = "b".repeat(64);
+        let bl_sha = "c".repeat(64);
+        let pt_sha = "d".repeat(64);
+
+        let sample_valid = serde_json::json!({
+            "schemaVersion": 1,
+            "models": [
+                { "id": "nerdqaxe-pp", "name": "NerdQAxe++ (4x BM1370)" },
+                { "id": "bitaxe-gamma", "name": "Bitaxe Gamma (BM1370)" }
+            ],
+            "releases": [
+                {
+                    "id": "una-axe-1.0.0",
+                    "version": "1.0.0",
+                    "channel": "stable",
+                    "kind": "esp32-s3",
+                    "chip": "esp32s3",
+                    "boards": ["nerdqaxe-pp", "bitaxe-gamma", "nerdoctaxe-gamma", "nerdaxe-gaia"],
+                    "app": {
+                        "url": "https://updates.unahash.com/una-axe/una-axe-esp32s3.bin",
+                        "sha256": app_sha,
+                        "size": app_payload.len() as u64
+                    },
+                    "merged": {
+                        "url": "https://updates.unahash.com/una-axe/una-axe-esp32s3-merged.bin",
+                        "sha256": merged_sha,
+                        "size": 1024 * 1024
+                    },
+                    "bootloader": {
+                        "url": "https://updates.unahash.com/una-axe/bootloader.bin",
+                        "sha256": bl_sha,
+                        "size": 24 * 1024
+                    },
+                    "partitionTable": {
+                        "url": "https://updates.unahash.com/una-axe/partition-table.bin",
+                        "sha256": pt_sha,
+                        "size": 4096
+                    }
+                }
+            ]
+        });
+        let valid_json = serde_json::to_string(&sample_valid).unwrap();
+
+        let mut bad_chip = sample_valid.clone();
+        bad_chip["releases"][0]["chip"] = serde_json::json!("esp32");
+        let bad_chip_json = serde_json::to_string(&bad_chip).unwrap();
+
+        let mut bad_kind = sample_valid.clone();
+        bad_kind["releases"][0]["kind"] = serde_json::json!("manual-nand");
+        let bad_kind_json = serde_json::to_string(&bad_kind).unwrap();
+
+        let mut bad_url = sample_valid.clone();
+        bad_url["releases"][0]["app"]["url"] =
+            serde_json::json!("https://evil.example/una-axe.bin");
+        let bad_url_json = serde_json::to_string(&bad_url).unwrap();
+
+        let bin_path = format!("/una-axe/{app_sha}.bin");
+        let (origin, _, handle) = spawn_mock_server(vec![
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                sign_test_envelope(&valid_json, &signing_key),
+                None,
+            ),
+            // Unsigned plain JSON rejected
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                valid_json.as_bytes().to_vec(),
+                None,
+            ),
+            // Invalid chip rejected
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                sign_test_envelope(&bad_chip_json, &signing_key),
+                None,
+            ),
+            // Invalid kind rejected
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                sign_test_envelope(&bad_kind_json, &signing_key),
+                None,
+            ),
+            // Untrusted URL rejected
+            (
+                UNA_AXE_CATALOG_PATH.into(),
+                200,
+                sign_test_envelope(&bad_url_json, &signing_key),
+                None,
+            ),
+            // Verified .bin download
+            (bin_path.clone(), 200, app_payload.clone(), None),
+        ]);
+
+        let cat = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
+        assert_eq!(cat.schema_version, 1);
+        assert_eq!(cat.models.len(), 2);
+        assert_eq!(cat.releases.len(), 1);
+        assert_eq!(cat.releases[0].chip, "esp32s3");
+        assert!(cat.releases[0].bootloader.is_some());
+        assert!(cat.releases[0].partition_table.is_some());
+
+        // Unsigned, bad chip, bad kind, bad URL all fail closed
+        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
+
+        // Verified .bin download + cache hit
+        let artifact = Esp32Artifact {
+            url: format!("{origin}{bin_path}"),
+            sha256: app_sha.clone(),
+            size: app_payload.len() as u64,
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let out1 = download_esp32_artifact(&artifact, cache.path(), |_, _| {}).unwrap();
+        assert!(!out1.cached);
+        assert_eq!(out1.path.extension().and_then(|e| e.to_str()), Some("bin"));
+        assert_eq!(fs::read(&out1.path).unwrap(), app_payload);
+
+        let out2 = download_esp32_artifact(&artifact, cache.path(), |_, _| {}).unwrap();
+        assert!(out2.cached);
+        assert_eq!(out2.path, out1.path);
 
         handle.join().unwrap();
     }

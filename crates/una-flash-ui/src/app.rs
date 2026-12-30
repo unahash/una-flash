@@ -1,0 +1,203 @@
+#[cfg(not(target_os = "android"))]
+use crate::desktop;
+use crate::i18n::Lang;
+#[cfg(target_os = "android")]
+use crate::mobile;
+#[cfg(not(target_os = "android"))]
+use crate::model::FileSlot;
+use crate::model::{is_valid_sha256, ChannelFilter, Checked, Form, Operation, SourceMode};
+use anyhow::Result;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_os = "android"))]
+use una_flash_core::catalog;
+use una_flash_core::catalog::{
+    CatalogV1, CatalogV2, DownloadOutcome, FlashReleases, SelfUpdateInfo,
+};
+
+pub(crate) enum Event {
+    Progress(String),
+    Done(Operation, Result<Value>),
+    CatalogLoaded(Result<(CatalogV1, CatalogV2, FlashReleases)>),
+    DownloadProgress {
+        id: String,
+        downloaded: u64,
+        total: u64,
+    },
+    DownloadDone {
+        id: String,
+        label: String,
+        sha256: String,
+        result: Result<DownloadOutcome>,
+    },
+    #[cfg(not(target_os = "android"))]
+    SdPrepared {
+        dest: PathBuf,
+        result: Result<Vec<String>>,
+    },
+    SelfUpdateProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    SelfUpdateDone(Result<DownloadOutcome>),
+}
+
+pub(crate) enum CatalogState {
+    Loading,
+    Ready { v1: CatalogV1, v2: CatalogV2 },
+    Offline(String),
+}
+
+pub(crate) struct ActiveDownload {
+    pub(crate) id: String,
+    pub(crate) downloaded: u64,
+    pub(crate) total: u64,
+}
+
+pub(crate) struct Flasher {
+    pub(crate) lang: Lang,
+    pub(crate) form: Form,
+    pub(crate) tx: Sender<Event>,
+    pub(crate) rx: Receiver<Event>,
+    pub(crate) busy: bool,
+    pub(crate) checked: Option<Checked>,
+    pub(crate) confirm: bool,
+    pub(crate) status: String,
+    pub(crate) error: bool,
+    pub(crate) active_stage: Option<usize>,
+    pub(crate) stage_completed: bool,
+    pub(crate) log: VecDeque<String>,
+    pub(crate) source_mode: SourceMode,
+    pub(crate) channel_filter: ChannelFilter,
+    pub(crate) selected_model: String,
+    pub(crate) catalog_state: CatalogState,
+    pub(crate) self_update: Option<SelfUpdateInfo>,
+    pub(crate) active_download: Option<ActiveDownload>,
+    pub(crate) verified_catalog_id: Option<String>,
+    pub(crate) download_error: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) sd_busy: bool,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) sd_status: Option<Result<String, String>>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) sd_picker: Option<(PathBuf, String, desktop::Picker)>,
+    pub(crate) self_update_progress: Option<(u64, u64)>,
+    pub(crate) self_update_saved: Option<PathBuf>,
+    pub(crate) self_update_error: Option<String>,
+    pub(crate) show_password: bool,
+    pub(crate) show_log_drawer: bool,
+    pub(crate) show_update_modal: bool,
+    pub(crate) show_older_versions: bool,
+    pub(crate) show_v2_components: bool,
+    pub(crate) show_ssh_advanced: bool,
+    pub(crate) copied_error_at: Option<f64>,
+    #[cfg(not(target_os = "android"))]
+    pub(crate) picker: Option<(FileSlot, desktop::Picker)>,
+    #[cfg(target_os = "android")]
+    pub(crate) mobile: mobile::Mobile,
+    #[cfg(target_os = "android")]
+    pub(crate) backups: Vec<String>,
+    #[cfg(target_os = "android")]
+    pub(crate) show_backups: bool,
+}
+
+impl Flasher {
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        #[cfg(target_os = "android")] mobile: mobile::Mobile,
+    ) -> Self {
+        crate::i18n::setup_fonts(&cc.egui_ctx);
+        crate::theme::apply(&cc.egui_ctx);
+        let (tx, rx) = mpsc::channel();
+        #[cfg(target_os = "android")]
+        mobile::register(cc.egui_ctx.clone());
+        let mut app = Self {
+            lang: Lang::detect_system(),
+            #[cfg(not(target_os = "android"))]
+            form: Form::default(),
+            #[cfg(target_os = "android")]
+            form: mobile.load(),
+            tx,
+            rx,
+            busy: false,
+            checked: None,
+            confirm: false,
+            status: String::new(),
+            error: false,
+            active_stage: None,
+            stage_completed: false,
+            log: VecDeque::new(),
+            source_mode: SourceMode::Catalog,
+            channel_filter: ChannelFilter::All,
+            selected_model: "z15e".into(),
+            catalog_state: CatalogState::Loading,
+            self_update: None,
+            active_download: None,
+            verified_catalog_id: None,
+            download_error: None,
+            #[cfg(not(target_os = "android"))]
+            sd_busy: false,
+            #[cfg(not(target_os = "android"))]
+            sd_status: None,
+            #[cfg(not(target_os = "android"))]
+            sd_picker: None,
+            self_update_progress: None,
+            self_update_saved: None,
+            self_update_error: None,
+            show_password: false,
+            show_log_drawer: false,
+            show_update_modal: false,
+            show_older_versions: false,
+            show_v2_components: false,
+            show_ssh_advanced: false,
+            copied_error_at: None,
+            #[cfg(not(target_os = "android"))]
+            picker: None,
+            #[cfg(target_os = "android")]
+            backups: mobile.backups(),
+            #[cfg(target_os = "android")]
+            mobile,
+            #[cfg(target_os = "android")]
+            show_backups: false,
+        };
+        app.refresh_catalog(&cc.egui_ctx);
+        app
+    }
+
+    pub(crate) fn cache_dir(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        {
+            self.mobile.catalog_cache_dir()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            catalog::default_cache_dir()
+        }
+    }
+
+    pub(crate) fn has_ready_firmware(&self) -> bool {
+        !self.form.firmware.location.trim().is_empty() && is_valid_sha256(&self.form.sha256)
+    }
+
+    pub(crate) fn fail(&mut self, err: impl std::fmt::Display) {
+        self.status = err.to_string();
+        self.error = true;
+        self.copied_error_at = None;
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.checked = None;
+        self.confirm = false;
+        self.status.clear();
+        self.error = false;
+        self.active_stage = None;
+        self.stage_completed = false;
+        self.copied_error_at = None;
+        #[cfg(target_os = "android")]
+        if let Err(e) = self.mobile.save(&self.form) {
+            self.fail(e);
+        }
+    }
+}

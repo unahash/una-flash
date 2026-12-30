@@ -1,0 +1,13 @@
+[package]
+name = "una-mtd-helper"
+version = "0.6.2"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hex = "0.4"
+libc = "0.2"
+sha2 = "0.10"

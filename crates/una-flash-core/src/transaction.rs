@@ -104,10 +104,6 @@ fn confirmation(result: &Value, trust: &str) -> Result<String> {
     ))
 }
 
-fn shell_argument(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
 fn cleanup_command(work: &str) -> String {
     format!("rm -f {work}/job.sh {work}/candidate.img {work}/backup.img {work}/una-mtd-helper; rmdir {work}")
 }
@@ -284,17 +280,13 @@ pub(crate) fn operate(
           {cleanup}\n echo 'Controller rebooted or launcher unavailable' >&2; exit 1\nfi\n\
         if ! mkdir {state}; then {cleanup}; echo 'Transaction already claimed; use UNA Flash Status' >&2; exit 1; fi\n\
         printf '%s\\n' {release_hash} > {state}/release\necho starting > {state}/status\n\
-        \"$NOHUP\" {shell} {work}/job.sh </dev/null >{state}/log 2>&1 &"
+        \"$NOHUP\" {shell} {work}/job.sh </dev/null >{state}/log 2>&1 &\n\
+        exit 0\n"
     );
     progress("Starting controller-side installation…");
     // After detach an SSH error can be ambiguous. Never remove the job or its backup here.
-    output(
-        ssh,
-        &format!("{shell} -c {}", shell_argument(&launch)),
-        &[],
-        120,
-    )
-    .context("Use UNA Flash Status to check the controller before retrying")?;
+    output(ssh, &format!("{shell} -s"), launch.as_bytes(), 120)
+        .context("Use UNA Flash Status to check the controller before retrying")?;
     wait_for_result(ssh, &state, release_hash, &mut progress)?;
     let nand = output(ssh, &format!("cat {state}/nand"), &[], 120)?;
     ensure!(
@@ -346,6 +338,7 @@ mod tests {
         probe: String,
         trust: String,
         commands: Vec<String>,
+        stdin: Vec<Vec<u8>>,
         nand: &'static str,
         status: &'static str,
         snapshot: Vec<u8>,
@@ -356,6 +349,7 @@ mod tests {
                 probe: format!("{TEST_MAC}\n{BOOT_ID}\nstock\n"),
                 trust: digest(b"host key"),
                 commands: Vec::new(),
+                stdin: Vec::new(),
                 nand: "program",
                 status: "verified",
                 snapshot: b".legacy_firmware_version 1\nvlegacy_firmware_cloud.conf -\nlegacy_firmware_pools.json -\n"
@@ -369,6 +363,7 @@ mod tests {
         }
         fn run_raw(&mut self, command: &str, data: &[u8], _: Duration) -> Result<Vec<u8>> {
             self.commands.push(command.to_owned());
+            self.stdin.push(data.to_vec());
             if command == PROBE {
                 return Ok(self.probe.as_bytes().to_vec());
             }
@@ -482,8 +477,12 @@ mod tests {
                 .position(|v| v.starts_with("cat > ") && v.ends_with(suffix))
                 .unwrap()
         };
+        let launch_index = ssh.commands.iter().position(|v| v == "/bin/sh -s").unwrap();
         assert!(index(" -s -- snapshot ") < write_index("/job.sh"));
-        assert!(write_index("/candidate.img") < index("/bin/sh -c"));
+        assert!(write_index("/candidate.img") < launch_index);
+        let launch_script = std::str::from_utf8(&ssh.stdin[launch_index]).unwrap();
+        assert!(launch_script.contains("job.sh"));
+        assert!(launch_script.ends_with("\nexit 0\n"));
     }
     #[test]
     fn corrupt_snapshot_never_detaches_or_transfers_candidate() {
@@ -497,8 +496,7 @@ mod tests {
         assert!(ssh
             .commands
             .iter()
-            .all(|s| !(s.starts_with("cat > ") && s.ends_with("/job.sh"))
-                && !s.starts_with("/bin/sh -c")));
+            .all(|s| !(s.starts_with("cat > ") && s.ends_with("/job.sh")) && s != "/bin/sh -s"));
         assert!(ssh.commands.last().unwrap().contains("rmdir"));
     }
     #[test]
@@ -614,10 +612,53 @@ mod tests {
         assert_eq!(installed["status"], "verified");
         assert!(ssh.commands.iter().any(|c| c.contains("/candidate.img")));
         assert!(ssh.commands.iter().all(|c| !c.ends_with("/backup.img")));
-        assert!(ssh
-            .commands
-            .iter()
-            .any(|c| c.starts_with("/bin/sh -c ") && c.contains("command -v nohup")));
+        assert!(ssh.commands.iter().zip(&ssh.stdin).any(|(c, d)| {
+            c == "/bin/sh -s"
+                && std::str::from_utf8(d).is_ok_and(|s| s.contains("command -v nohup"))
+        }));
+    }
+
+    #[test]
+    fn all_ssh_exec_commands_stay_well_below_dropbear_max_cmd_len() {
+        const MAX_SAFE_CMD_LEN: usize = 512;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut req, release) = fixtures(dir.path());
+        let mac = "aa:bb:cc:dd:ee:ff";
+
+        for mode in ["stock", "runtime", "installer"] {
+            let mut ssh = Mock {
+                probe: format!("{mac}\n{BOOT_ID}\n{mode}\n"),
+                snapshot: b".legacy_firmware_version -\nlegacy_firmware_cloud.conf -\nlegacy_firmware_pools.json -\n"
+                    .to_vec(),
+                ..Mock::default()
+            };
+            req.action = Action::Check;
+            req.confirm = None;
+            let checked = operate(&req, &req.host, &mut ssh, &release, |_| {}).unwrap();
+            req.action = Action::Install;
+            req.confirm = Some(checked["confirmation"].as_str().unwrap().to_owned());
+            let installed = operate(&req, &req.host, &mut ssh, &release, |_| {}).unwrap();
+            assert_eq!(installed["status"], "verified");
+
+            for cmd in &ssh.commands {
+                assert!(
+                    cmd.len() < MAX_SAFE_CMD_LEN,
+                    "SSH exec command in mode {mode} is {} bytes (limit {MAX_SAFE_CMD_LEN}): {cmd}",
+                    cmd.len()
+                );
+            }
+            let (launch_cmd, launch_stdin) = ssh
+                .commands
+                .iter()
+                .zip(&ssh.stdin)
+                .find(|(c, _)| *c == "/bin/sh -s")
+                .expect("expected /bin/sh -s install launch");
+            assert_eq!(launch_cmd, "/bin/sh -s");
+            let script = std::str::from_utf8(launch_stdin).unwrap();
+            assert!(script.contains("job.sh"));
+            assert!(script.ends_with("\nexit 0\n"));
+        }
+        assert!(REBOOT_COMMAND.len() < MAX_SAFE_CMD_LEN);
     }
 
     struct RebootMock {

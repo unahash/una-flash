@@ -101,9 +101,106 @@ fn ar_entry(out: &mut File, name: &str, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn deb(out: File, arch: &str, stage: &[Entry]) -> Result<()> {
+fn format_glibc_version(v: (u32, u32, u32)) -> String {
+    if v.2 > 0 {
+        format!("{}.{}.{}", v.0, v.1, v.2)
+    } else {
+        format!("{}.{}", v.0, v.1)
+    }
+}
+
+fn parse_glibc_tuple(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = match parts.next() {
+        Some(p) => p.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_max_glibc_version(text: &str) -> Option<String> {
+    let mut max_ver: Option<(u32, u32, u32)> = None;
+    let bytes = text.as_bytes();
+    let needle = b"GLIBC_";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        let Some(pos) = text[i..].find("GLIBC_") else {
+            break;
+        };
+        let abs = i + pos;
+        let boundary_ok =
+            abs == 0 || !matches!(bytes[abs - 1], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_');
+        if boundary_ok {
+            let rest = &text[abs + needle.len()..];
+            let ver_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                .count();
+            let ver_str = rest[..ver_len].trim_end_matches('.');
+            if let Some(parsed) = parse_glibc_tuple(ver_str) {
+                max_ver = Some(match max_ver {
+                    Some(cur) if cur >= parsed => cur,
+                    _ => parsed,
+                });
+            }
+        }
+        i = abs + needle.len();
+    }
+    max_ver.map(format_glibc_version)
+}
+
+fn read_elf_version_info(bin_path: &Path) -> Result<String> {
+    let tools: &[(&str, &[&str])] = &[("readelf", &["--version-info", "-W"]), ("objdump", &["-T"])];
+    let mut errors = Vec::new();
+    for (tool, args) in tools {
+        match Command::new(tool).args(*args).arg(bin_path).output() {
+            Ok(out) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                errors.push(format!(
+                    "{tool} exited with {}: {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+            Err(err) => {
+                errors.push(format!("failed to run {tool}: {err}"));
+            }
+        }
+    }
+    bail!(
+        "failed to inspect ELF GLIBC symbol versions for {}: {}",
+        bin_path.display(),
+        errors.join("; ")
+    );
+}
+
+fn detect_deb_depends(bin_path: &Path) -> Result<String> {
+    let output = read_elf_version_info(bin_path)?;
+    let max_glibc = parse_max_glibc_version(&output).with_context(|| {
+        format!(
+            "no GLIBC symbol version requirements found in {}",
+            bin_path.display()
+        )
+    })?;
+    Ok(format!(
+        "libc6 (>= {max_glibc}), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxrandr2, libxi6, libgl1, libegl1"
+    ))
+}
+
+fn deb(out: File, arch: &str, bin_path: &Path, stage: &[Entry]) -> Result<()> {
     let mut out = out;
-    let control = format!("Package: una-flash\nVersion: {VERSION}\nArchitecture: {arch}\nSection: utils\nPriority: optional\nMaintainer: UNA Flash maintainers\nDepends: libc6 (>= 2.28), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxrandr2, libxi6, libgl1, libegl1\nDescription: UNA Flash graphical firmware installer for Antminer Z15 / Z15e / Z15j\n");
+    let depends = detect_deb_depends(bin_path)?;
+    let control = format!(
+        "Package: una-flash\nVersion: {VERSION}\nArchitecture: {arch}\nSection: utils\nPriority: optional\nMaintainer: UNA Flash maintainers\nDepends: {depends}\nDescription: UNA Flash graphical firmware installer for Antminer Z15 / Z15e / Z15j\n"
+    );
     let mut fields = Vec::new();
     targz(&mut fields, &[Entry::text("control", control)])?;
     let mut data = Vec::new();
@@ -322,11 +419,8 @@ fn main() -> Result<()> {
         )?];
         archive(temporary.reopen()?, &entries)?;
     } else {
-        let mut entries = vec![Entry::file(
-            "UNA-Flash/UNA-Flash",
-            &bin.join("una-flash-ui"),
-            0o755,
-        )?];
+        let linux_bin = bin.join("una-flash-ui");
+        let mut entries = vec![Entry::file("UNA-Flash/UNA-Flash", &linux_bin, 0o755)?];
         targz(temporary.as_file_mut(), &entries)?;
         let deb_arch = if arch == "aarch64" { "arm64" } else { "amd64" };
         entries[0].path = "usr/bin/una-flash".into();
@@ -341,11 +435,56 @@ fn main() -> Result<()> {
         ));
         let dpkg = outdir.join(format!("una-flash_{VERSION}_{deb_arch}.deb"));
         let tmp = tempfile::NamedTempFile::new_in(&outdir)?;
-        deb(tmp.reopen()?, deb_arch, &entries)?;
+        deb(tmp.reopen()?, deb_arch, &linux_bin, &entries)?;
         tmp.persist(&dpkg)?;
         println!("{}", dpkg.display());
     }
     temporary.persist(&output)?;
     println!("{}", output.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_max_glibc_version;
+
+    #[test]
+    fn parses_max_glibc_from_readelf_and_objdump() {
+        let readelf = r#"
+  0x0010: Name: GLIBC_2.2.5  Flags: none  Version: 14
+  0x0020: Name: GLIBC_2.17  Flags: none  Version: 12
+  0x0030: Name: GLIBC_2.35  Flags: none  Version: 8
+  0x0040: Name: GLIBC_PRIVATE  Flags: none  Version: 2
+  0x0050: Name: GLIBC_2.43  Flags: none  Version: 1
+"#;
+        assert_eq!(parse_max_glibc_version(readelf).as_deref(), Some("2.43"));
+
+        let objdump = "0000000000000000      DF *UND*\t0000000000000000 (GLIBC_2.2.5) memcpy\n0000000000000000      DF *UND*\t0000000000000000 (GLIBC_2.35) hypot\n";
+        assert_eq!(parse_max_glibc_version(objdump).as_deref(), Some("2.35"));
+    }
+
+    #[test]
+    fn compares_numeric_components_and_handles_patch() {
+        assert_eq!(
+            parse_max_glibc_version("GLIBC_2.9 GLIBC_2.17 GLIBC_2.2.5").as_deref(),
+            Some("2.17")
+        );
+        assert_eq!(
+            parse_max_glibc_version("GLIBC_2.2.5").as_deref(),
+            Some("2.2.5")
+        );
+        assert_eq!(
+            parse_max_glibc_version("GLIBC_2.3 GLIBC_2.3.4").as_deref(),
+            Some("2.3.4")
+        );
+    }
+
+    #[test]
+    fn ignores_empty_missing_and_non_version_entries() {
+        assert_eq!(parse_max_glibc_version(""), None);
+        assert_eq!(parse_max_glibc_version("GLIBC_PRIVATE"), None);
+        assert_eq!(parse_max_glibc_version("NOTGLIBC_2.99"), None);
+        assert_eq!(parse_max_glibc_version("GLIBC_2.43.1.0"), None);
+        assert_eq!(parse_max_glibc_version("no symbols here"), None);
+    }
 }

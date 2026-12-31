@@ -22,19 +22,21 @@ jobs:
   package-linux:
     name: Package Linux (x86_64)
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          targets: x86_64-unknown-linux-gnu,armv7-unknown-linux-musleabihf
-
-      - name: Install Linux UI build dependencies
+      - name: Install Linux build and UI dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            git \
+            binutils \
+            dpkg-dev \
             build-essential \
             pkg-config \
             libx11-dev \
@@ -45,6 +47,13 @@ jobs:
             libxkbcommon-x11-dev \
             libgl1-mesa-dev \
             libegl1-mesa-dev
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-gnu,armv7-unknown-linux-musleabihf
 
       - name: Build static ARMv7 una-mtd-helper
         run: |
@@ -56,9 +65,30 @@ jobs:
       - name: Build una-flash-ui (Linux x86_64)
         run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p una-flash-ui
 
+      - name: Verify Linux GLIBC compatibility (<= 2.35)
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/una-flash-ui"
+          VERSIONS="$(readelf --version-info -W "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV)"
+          if [[ -z "$VERSIONS" ]]; then
+            echo "ERROR: Could not detect any GLIBC version symbols in $BIN" >&2
+            exit 1
+          fi
+          echo "Required GLIBC symbol versions in $BIN:"
+          echo "$VERSIONS"
+          MAX_VER="$(echo "$VERSIONS" | tail -n 1)"
+          echo "Maximum required GLIBC version: $MAX_VER"
+          HIGHEST_ALLOWED="2.35"
+          if [[ "$(printf '%s\n%s\n' "$HIGHEST_ALLOWED" "$MAX_VER" | sort -V | tail -n 1)" != "$HIGHEST_ALLOWED" ]]; then
+            echo "ERROR: $BIN requires GLIBC_${MAX_VER}, exceeding maximum allowed GLIBC_${HIGHEST_ALLOWED}" >&2
+            exit 1
+          fi
+
       - name: Package Linux artifacts
         run: |
+          set -euo pipefail
           cargo run --locked -p xtask -- x86_64-unknown-linux-gnu dist/release
+          dpkg-deb -I dist/release/una-flash_*.deb
           (cd dist/release && sha256sum UNA-Flash-*.tar.gz una-flash_*.deb > SHA256SUMS.linux)
 
       - name: Upload Linux artifact

@@ -237,6 +237,92 @@ pub fn generate_ed25519_keypair(
 const MIB: usize = 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(15);
 
+const LEGACY_KEX_FALLBACKS: &[russh::kex::Name] = &[
+    russh::kex::DH_G14_SHA1,
+    russh::kex::DH_G1_SHA1,
+    russh::kex::DH_GEX_SHA1,
+];
+
+const LEGACY_CIPHER_FALLBACKS: &[russh::cipher::Name] = &[
+    russh::cipher::AES_256_CBC,
+    russh::cipher::AES_128_CBC,
+    russh::cipher::TRIPLE_DES_CBC,
+];
+
+const LEGACY_MAC_FALLBACKS: &[russh::mac::Name] =
+    &[russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1];
+
+const KEX_EXTENSIONS: &[russh::kex::Name] = &[
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
+fn extend_unique<T: Copy + PartialEq>(list: &mut Vec<T>, extra: &[T]) {
+    for &item in extra {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+}
+
+fn ssh_client_config(host_trust: &HostTrust) -> Result<client::Config> {
+    let mut config = client::Config {
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    };
+
+    // Preserve modern defaults first and append legacy Dropbear fallbacks before
+    // KEX extension pseudo-algorithms (ext-info-* / kex-strict-*).
+    let mut kex = Vec::with_capacity(config.preferred.kex.len() + LEGACY_KEX_FALLBACKS.len());
+    let mut extensions = Vec::new();
+    for &alg in config.preferred.kex.iter() {
+        if KEX_EXTENSIONS.contains(&alg) {
+            extensions.push(alg);
+        } else {
+            kex.push(alg);
+        }
+    }
+    extend_unique(&mut kex, LEGACY_KEX_FALLBACKS);
+    extend_unique(&mut kex, &extensions);
+    config.preferred.kex = std::borrow::Cow::Owned(kex);
+
+    let mut cipher = config.preferred.cipher.to_vec();
+    extend_unique(&mut cipher, LEGACY_CIPHER_FALLBACKS);
+    config.preferred.cipher = std::borrow::Cow::Owned(cipher);
+
+    let mut mac = config.preferred.mac.to_vec();
+    extend_unique(&mut mac, LEGACY_MAC_FALLBACKS);
+    config.preferred.mac = std::borrow::Cow::Owned(mac);
+
+    if let HostTrust::Pinned(pins) = host_trust {
+        // A server can offer both Ed25519 and RSA while the operator pins only one.
+        // Negotiate an available pinned algorithm, keeping russh's ordering and policy.
+        config.preferred.key.to_mut().retain(|alg| {
+            pins.allowed.iter().any(|key| {
+                let pinned = key.algorithm();
+                alg == &pinned
+                    || matches!(
+                        (alg, pinned),
+                        (
+                            russh::keys::Algorithm::Rsa { .. },
+                            russh::keys::Algorithm::Rsa { .. }
+                        )
+                    )
+            })
+        });
+        ensure!(
+            !config.preferred.key.is_empty(),
+            "No mutually supported pinned host-key algorithm"
+        );
+    }
+
+    Ok(config)
+}
+
 fn read_small(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file =
         std::fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
@@ -517,33 +603,7 @@ impl NativeSsh {
         seen_fingerprint: Arc<Mutex<Option<String>>>,
         identity: &Identity,
     ) -> Result<client::Handle<HostVerifier>> {
-        let mut config = client::Config {
-            keepalive_interval: Some(Duration::from_secs(10)),
-            keepalive_max: 3,
-            nodelay: true,
-            ..Default::default()
-        };
-        if let HostTrust::Pinned(ref pins) = host_trust {
-            // A server can offer both Ed25519 and RSA while the operator pins only one.
-            // Negotiate an available pinned algorithm, keeping russh's ordering and policy.
-            config.preferred.key.to_mut().retain(|alg| {
-                pins.allowed.iter().any(|key| {
-                    let pinned = key.algorithm();
-                    alg == &pinned
-                        || matches!(
-                            (alg, pinned),
-                            (
-                                russh::keys::Algorithm::Rsa { .. },
-                                russh::keys::Algorithm::Rsa { .. }
-                            )
-                        )
-                })
-            });
-            ensure!(
-                !config.preferred.key.is_empty(),
-                "No mutually supported pinned host-key algorithm"
-            );
-        }
+        let config = ssh_client_config(&host_trust)?;
         let verifier = HostVerifier {
             mode: host_trust,
             seen_fingerprint,
@@ -733,6 +793,99 @@ mod tests {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const KEY2: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    #[test]
+    fn ssh_client_config_supports_legacy_dropbear_algorithms_after_modern_defaults() {
+        let config = ssh_client_config(&HostTrust::Tofu).unwrap();
+
+        let kex = &*config.preferred.kex;
+        assert_eq!(kex[0], russh::kex::MLKEM768X25519_SHA256);
+        assert_eq!(kex[1], russh::kex::CURVE25519);
+        let ext_pos = kex
+            .iter()
+            .position(|a| *a == russh::kex::EXTENSION_SUPPORT_AS_CLIENT)
+            .expect("missing ext-info-c");
+        for legacy in [
+            russh::kex::DH_G14_SHA1,
+            russh::kex::DH_G1_SHA1,
+            russh::kex::DH_GEX_SHA1,
+        ] {
+            let pos = kex
+                .iter()
+                .position(|a| *a == legacy)
+                .unwrap_or_else(|| panic!("missing legacy kex {legacy:?}"));
+            assert!(
+                pos > 1 && pos < ext_pos,
+                "legacy kex {legacy:?} at {pos} should follow modern defaults and precede ext-info-c at {ext_pos}"
+            );
+            assert_eq!(
+                kex.iter().filter(|a| **a == legacy).count(),
+                1,
+                "duplicate kex {legacy:?}"
+            );
+        }
+        assert!(kex.contains(&russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT));
+
+        let mac = &*config.preferred.mac;
+        assert_eq!(mac[0], russh::mac::HMAC_SHA512_ETM);
+        for legacy in [russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1] {
+            assert!(mac.contains(&legacy), "missing legacy mac {legacy:?}");
+            assert_eq!(
+                mac.iter().filter(|a| **a == legacy).count(),
+                1,
+                "duplicate mac {legacy:?}"
+            );
+        }
+
+        let cipher = &*config.preferred.cipher;
+        assert_eq!(cipher[0], russh::cipher::CHACHA20_POLY1305);
+        for legacy in [
+            russh::cipher::AES_256_CBC,
+            russh::cipher::AES_128_CBC,
+            russh::cipher::TRIPLE_DES_CBC,
+        ] {
+            assert!(cipher.contains(&legacy), "missing legacy cipher {legacy:?}");
+            assert_eq!(
+                cipher.iter().filter(|a| **a == legacy).count(),
+                1,
+                "duplicate cipher {legacy:?}"
+            );
+        }
+
+        assert!(config
+            .preferred
+            .key
+            .contains(&russh::keys::Algorithm::Rsa { hash: None }));
+    }
+
+    #[test]
+    fn ssh_client_config_pinned_filters_host_keys_without_stripping_legacy_fallbacks() {
+        let ed25519 = PublicKey::from_openssh(KEY).unwrap();
+        let pins = Pins {
+            allowed: vec![ed25519],
+            revoked: Vec::new(),
+        };
+        let config = ssh_client_config(&HostTrust::Pinned(pins)).unwrap();
+
+        assert_eq!(&*config.preferred.key, &[russh::keys::Algorithm::Ed25519]);
+        assert!(config.preferred.kex.contains(&russh::kex::DH_G14_SHA1));
+        assert!(config.preferred.kex.contains(&russh::kex::DH_G1_SHA1));
+        assert!(config.preferred.kex.contains(&russh::kex::DH_GEX_SHA1));
+        assert!(config.preferred.mac.contains(&russh::mac::HMAC_SHA1));
+        assert!(config.preferred.mac.contains(&russh::mac::HMAC_SHA1_ETM));
+        assert!(config
+            .preferred
+            .cipher
+            .contains(&russh::cipher::AES_256_CBC));
+        assert!(config
+            .preferred
+            .cipher
+            .contains(&russh::cipher::AES_128_CBC));
+        assert!(config
+            .preferred
+            .cipher
+            .contains(&russh::cipher::TRIPLE_DES_CBC));
+    }
 
     #[test]
     fn exact_port_negation_and_revocation() {

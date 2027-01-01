@@ -420,8 +420,9 @@ pub fn models_from_index(index: Option<&CatalogIndex>, axe_models: &[Esp32Model]
 }
 
 pub fn compare_esp32_releases_desc(a: &Esp32Release, b: &Esp32Release) -> Ordering {
-    compare_versions_desc(&a.version, &b.version)
-        .then_with(|| channel_rank(&a.channel).cmp(&channel_rank(&b.channel)))
+    channel_rank(&a.channel)
+        .cmp(&channel_rank(&b.channel))
+        .then_with(|| compare_versions_desc(&a.version, &b.version))
         .then_with(|| b.id.cmp(&a.id))
 }
 
@@ -441,8 +442,8 @@ pub enum SourceMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ChannelFilter {
-    #[default]
     All,
+    #[default]
     Stable,
     Rc,
 }
@@ -1142,6 +1143,7 @@ mod tests {
             ]
         );
 
+        assert_eq!(ChannelFilter::default(), ChannelFilter::Stable);
         assert!(ChannelFilter::All.matches("stable"));
         assert!(ChannelFilter::All.matches("rc"));
         assert!(ChannelFilter::Stable.matches("stable"));
@@ -1150,5 +1152,45 @@ mod tests {
         assert!(ChannelFilter::Rc.matches("rc"));
         assert!(ChannelFilter::Rc.matches("RC"));
         assert!(!ChannelFilter::Rc.matches("stable"));
+
+        let mk_art = || {
+            una_flash_core::catalog::Esp32Artifact {
+            url: "https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            sha256: "a".repeat(64),
+            size: 1024,
+        }
+        };
+        let stable_rel = Esp32Release {
+            id: "una-axe-1.5.0".into(),
+            version: "1.5.0".into(),
+            channel: "stable".into(),
+            kind: "esp32-s3".into(),
+            chip: "esp32s3".into(),
+            boards: vec!["bitaxe-gamma".into()],
+            app: mk_art(),
+            merged: mk_art(),
+            bootloader: None,
+            partition_table: None,
+            oci_ref: None,
+        };
+        let rc_rel = Esp32Release {
+            id: "una-axe-2.0.0-rc.1".into(),
+            version: "2.0.0-rc.1".into(),
+            channel: "rc".into(),
+            kind: "esp32-s3".into(),
+            chip: "esp32s3".into(),
+            boards: vec!["bitaxe-gamma".into()],
+            app: mk_art(),
+            merged: mk_art(),
+            bootloader: None,
+            partition_table: None,
+            oci_ref: None,
+        };
+        let mut esp_releases = [rc_rel, stable_rel];
+        esp_releases.sort_by(compare_esp32_releases_desc);
+        assert_eq!(esp_releases[0].channel, "stable");
+        assert_eq!(esp_releases[0].version, "1.5.0");
+        assert_eq!(esp_releases[1].channel, "rc");
+        assert_eq!(esp_releases[1].version, "2.0.0-rc.1");
     }
 }

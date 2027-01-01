@@ -77,6 +77,7 @@ impl Lang {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub struct Strings {
     // Top bar
     pub syncing: &'static str,
@@ -110,6 +111,7 @@ pub struct Strings {
     pub older_versions_label: &'static str,
     pub no_zip_title: &'static str,
     pub no_zip_body: &'static str,
+    pub show_all_channels: &'static str,
     pub choose_local_zip: &'static str,
     pub ota_components_title: &'static str,
     pub ota_components_note: &'static str,
@@ -352,6 +354,7 @@ const EN: Strings = Strings {
     no_zip_title: "No installable ZIP for this model and channel",
     no_zip_body:
         "Full manual-NAND images are not published yet. Switch channel or pick a local ZIP.",
+    show_all_channels: "Show all channels",
     choose_local_zip: "Choose local ZIP",
     ota_components_title: "UNA OS components (OTA)",
     ota_components_note: "Updated automatically via the miner web UI",
@@ -547,6 +550,7 @@ const RU: Strings = Strings {
     older_versions_label: "Другие версии",
     no_zip_title: "Нет установочного ZIP для этой модели и канала",
     no_zip_body: "Полные manual-NAND образы ещё не опубликованы. Переключите канал или выберите локальный ZIP.",
+    show_all_channels: "Показать все каналы",
     choose_local_zip: "Выбрать локальный ZIP",
     ota_components_title: "Компоненты UNA OS (OTA)",
     ota_components_note: "Обновляются через веб-интерфейс асика",
@@ -742,6 +746,7 @@ const ES: Strings = Strings {
     no_zip_title: "No hay ZIP instalable para este modelo y canal",
     no_zip_body:
         "Las imágenes manual-NAND aún no están publicadas. Cambie el canal o elija un ZIP local.",
+    show_all_channels: "Mostrar todos los canales",
     choose_local_zip: "Elegir ZIP local",
     ota_components_title: "Componentes UNA OS (OTA)",
     ota_components_note: "Se actualizan desde la interfaz web del equipo",
@@ -939,6 +944,7 @@ const FR: Strings = Strings {
     older_versions_label: "Autres versions",
     no_zip_title: "Aucun ZIP installable pour ce modèle et canal",
     no_zip_body: "Les images manual-NAND ne sont pas encore publiées. Changez de canal ou choisissez un ZIP local.",
+    show_all_channels: "Afficher tous les canaux",
     choose_local_zip: "Choisir un ZIP local",
     ota_components_title: "Composants UNA OS (OTA)",
     ota_components_note: "Mis à jour via l'interface web du mineur",
@@ -1134,6 +1140,7 @@ const PT: Strings = Strings {
     no_zip_title: "Sem ZIP instalável para este modelo e canal",
     no_zip_body:
         "As imagens manual-NAND ainda não foram publicadas. Troque o canal ou use um ZIP local.",
+    show_all_channels: "Mostrar todos os canais",
     choose_local_zip: "Escolher ZIP local",
     ota_components_title: "Componentes UNA OS (OTA)",
     ota_components_note: "Atualizados pela interface web do minerador",
@@ -1330,6 +1337,7 @@ const ZH_HANS: Strings = Strings {
     older_versions_label: "其他版本",
     no_zip_title: "当前机型与渠道暂无可刷写 ZIP",
     no_zip_body: "尚未发布完整 manual-NAND 镜像，请切换渠道或选择本地 ZIP。",
+    show_all_channels: "显示全部渠道",
     choose_local_zip: "选择本地 ZIP",
     ota_components_title: "UNA OS 组件 (OTA)",
     ota_components_note: "通过矿机网页界面自动更新",
@@ -1525,6 +1533,7 @@ fn candidate_fallback_fonts() -> &'static [&'static str] {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         &[
+            "/system/fonts/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -1609,6 +1618,7 @@ mod tests {
             s.older_versions_label,
             s.no_zip_title,
             s.no_zip_body,
+            s.show_all_channels,
             s.choose_local_zip,
             s.ota_components_title,
             s.ota_components_note,

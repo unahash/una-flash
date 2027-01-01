@@ -2,7 +2,7 @@ use crate::app::{CatalogState, FamilyCatalogState, Flasher};
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
 use crate::i18n::strings;
-use crate::model::{self, FileSlot, SourceMode};
+use crate::model::{self, ChannelFilter, FileSlot, SourceMode};
 use crate::theme;
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
@@ -76,7 +76,7 @@ impl Flasher {
             .map(str::to_ascii_lowercase)
             .or_else(|| model::infer_asic_family(&self.selected_model))
         else {
-            self.render_no_zip_card(ui);
+            self.render_no_zip_card(ui, false);
             return;
         };
 
@@ -201,7 +201,9 @@ impl Flasher {
                 }
             }
         } else {
-            self.render_no_zip_card(ui);
+            let has_other_channels =
+                self.channel_filter != ChannelFilter::All && !family_catalog.channels.is_empty();
+            self.render_no_zip_card(ui, has_other_channels);
             ui.add_space(8.0);
         }
 
@@ -243,7 +245,7 @@ impl Flasher {
         }
     }
 
-    fn render_no_zip_card(&mut self, ui: &mut egui::Ui) {
+    fn render_no_zip_card(&mut self, ui: &mut egui::Ui, has_other_channels: bool) {
         let s = strings(self.lang);
         theme::surface_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -260,26 +262,34 @@ impl Flasher {
                     .size(12.0),
             );
             ui.add_space(6.0);
-            if ui
-                .add(theme::secondary_button_sized(s.choose_local_zip, 30.0))
-                .clicked()
-            {
-                self.source_mode = SourceMode::Local;
-                #[cfg(not(target_os = "android"))]
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if has_other_channels
+                    && ui.add(theme::compact_button(s.show_all_channels)).clicked()
                 {
-                    self.picker = Some((
-                        FileSlot::Firmware,
-                        desktop::Picker::new_for_slot(
-                            &self.form.firmware.location,
+                    self.channel_filter = ChannelFilter::All;
+                }
+                if ui
+                    .add(theme::secondary_button_sized(s.choose_local_zip, 30.0))
+                    .clicked()
+                {
+                    self.source_mode = SourceMode::Local;
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        self.picker = Some((
                             FileSlot::Firmware,
-                        ),
-                    ));
+                            desktop::Picker::new_for_slot(
+                                &self.form.firmware.location,
+                                FileSlot::Firmware,
+                            ),
+                        ));
+                    }
+                    #[cfg(target_os = "android")]
+                    if let Err(e) = self.mobile.pick(FileSlot::Firmware) {
+                        self.fail(e);
+                    }
                 }
-                #[cfg(target_os = "android")]
-                if let Err(e) = self.mobile.pick(FileSlot::Firmware) {
-                    self.fail(e);
-                }
-            }
+            });
         });
     }
 

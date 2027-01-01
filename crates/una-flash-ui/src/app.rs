@@ -21,7 +21,9 @@ use una_flash_core::catalog;
 use una_flash_core::catalog::{
     AsicFamilyCatalog, CatalogIndex, DownloadOutcome, Esp32Catalog, FlashReleases, SelfUpdateInfo,
 };
-use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport, AxeUsbReport, SerialPortInfo};
+use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport};
+#[cfg(not(target_os = "android"))]
+use una_flash_core::esp32::{AxeUsbReport, SerialPortInfo};
 use una_flash_core::ssh::{
     self, GeneratedSshKey, DEFAULT_GENERATED_KEY_COMMENT, DEFAULT_GENERATED_KEY_NAME,
 };
@@ -99,6 +101,7 @@ pub(crate) enum Event {
     #[cfg(not(target_os = "android"))]
     AxePortsLoaded(Result<Vec<SerialPortInfo>>),
     AxeProbeDone(Result<AxeDeviceInfo>),
+    #[cfg(not(target_os = "android"))]
     AxeBootloaderDone(Result<()>),
     AxeDownloadProgress {
         id: String,
@@ -177,6 +180,7 @@ pub(crate) struct Flasher {
     pub(crate) self_update_progress: Option<(u64, u64)>,
     pub(crate) self_update_saved: Option<PathBuf>,
     pub(crate) self_update_error: Option<String>,
+    #[cfg(not(target_os = "android"))]
     pub(crate) show_password: bool,
     pub(crate) show_log_drawer: bool,
     pub(crate) show_update_modal: bool,
@@ -236,7 +240,7 @@ impl Flasher {
             reboot_error: None,
             log: VecDeque::new(),
             source_mode: SourceMode::Catalog,
-            channel_filter: ChannelFilter::All,
+            channel_filter: ChannelFilter::Stable,
             selected_model: "z15e".into(),
             catalog_state: CatalogState::Loading,
             asic_families: BTreeMap::new(),
@@ -254,6 +258,7 @@ impl Flasher {
             self_update_progress: None,
             self_update_saved: None,
             self_update_error: None,
+            #[cfg(not(target_os = "android"))]
             show_password: false,
             show_log_drawer: false,
             show_update_modal: false,

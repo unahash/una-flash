@@ -20,20 +20,27 @@ public final class MainActivity extends NativeActivity {
     static { System.loadLibrary("una_flash_ui"); }
 
     private static final int EXPORT = 10;
+    private static final long MAX_BACKUP_EXPORT_BYTES = 4L * 1024 * 1024;
+    private static final long MAX_APK_EXPORT_BYTES = 128L * 1024 * 1024;
     private static native void documentChosen(int slot, String uri, String name);
     private static native void textEntered(int field, String value);
     private static native void notice(String text);
     private String pendingExport;
+    private long pendingExportLimit = MAX_BACKUP_EXPORT_BYTES;
 
     // Document providers may re-create the Activity while a picker is open.
     @Override public void onCreate(Bundle state) {
-        if (state != null) pendingExport = state.getString("export");
+        if (state != null) {
+            pendingExport = state.getString("export");
+            pendingExportLimit = state.getLong("exportLimit", MAX_BACKUP_EXPORT_BYTES);
+        }
         super.onCreate(state);
     }
 
     @Override public void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putString("export", pendingExport);
+        state.putLong("exportLimit", pendingExportLimit);
     }
 
     public void keepAwake(boolean on) {
@@ -58,7 +65,7 @@ public final class MainActivity extends NativeActivity {
             input.setSingleLine(true);
             int type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             if (field == 1) type = InputType.TYPE_CLASS_NUMBER;
-            if (field == 3) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
+            if (field == 3 || field == 5) type = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD;
             input.setInputType(type);
             input.setText(previous);
             input.selectAll();
@@ -93,7 +100,22 @@ public final class MainActivity extends NativeActivity {
         }
     }
 
-    public void exportFile(String path, String name) {
+    public void openUrl(String url) {
+        if (url == null || !url.startsWith("https://")) {
+            notice("Only HTTPS URLs are supported.");
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                startActivity(intent);
+            } catch (Exception e) {
+                notice("Failed to open link: " + e.getMessage());
+            }
+        });
+    }
+
+    private void exportDocument(String path, String name, String mimeType, long maxBytes) {
         runOnUiThread(() -> {
             if (pendingExport != null) {
                 new File(path).delete();
@@ -101,10 +123,19 @@ public final class MainActivity extends NativeActivity {
                 return;
             }
             pendingExport = path;
-            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+            pendingExportLimit = maxBytes;
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType(mimeType)
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, name);
             startActivityForResult(intent, EXPORT);
         });
+    }
+
+    public void exportFile(String path, String name) {
+        exportDocument(path, name, "application/zip", MAX_BACKUP_EXPORT_BYTES);
+    }
+
+    public void exportApk(String path, String name) {
+        exportDocument(path, name, "application/vnd.android.package-archive", MAX_APK_EXPORT_BYTES);
     }
 
     @Override protected void onActivityResult(int request, int code, Intent data) {
@@ -112,17 +143,19 @@ public final class MainActivity extends NativeActivity {
         Uri uri = code == RESULT_OK && data != null ? data.getData() : null;
         if (request == EXPORT && pendingExport != null) {
             File archive = new File(pendingExport);
+            long limit = pendingExportLimit;
             pendingExport = null;
+            pendingExportLimit = MAX_BACKUP_EXPORT_BYTES;
             if (uri == null) { archive.delete(); return; }
             new Thread(() -> {
                 try (FileInputStream in = new FileInputStream(archive);
                      OutputStream out = getContentResolver().openOutputStream(uri,"wt")) {
                     if (out == null) throw new IOException("Не удалось открыть файл назначения.");
-                    transfer(in, out, 4L * 1024 * 1024);
+                    transfer(in, out, limit);
                     out.flush();
-                    notice("Резервная копия сохранена.");
+                    notice("Файл сохранён.");
                 } catch (Exception e) {
-                    notice("Не удалось сохранить копию. " + e.getMessage());
+                    notice("Не удалось сохранить файл. " + e.getMessage());
                 } finally {
                     archive.delete();
                 }

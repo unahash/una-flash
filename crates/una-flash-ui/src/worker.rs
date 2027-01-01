@@ -8,14 +8,12 @@ use crate::i18n::{stage_text, strings};
 #[cfg(target_os = "android")]
 use crate::mobile;
 #[cfg(not(target_os = "android"))]
-use crate::model::AxeFlashMethod;
-#[cfg(not(target_os = "android"))]
 use crate::model::AxeUsbMode;
 #[cfg(target_os = "android")]
 use crate::model::FileSlot;
 use crate::model::{
-    detect_asic_family, is_axe_model, stage_index, AxeFileSlot, Checked, Document, Operation,
-    SourceMode, TargetFamily,
+    detect_asic_family, is_axe_model, stage_index, AxeFileSlot, AxeFlashMethod, Checked, Document,
+    Operation, SourceMode, TargetFamily,
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -901,8 +899,26 @@ impl Flasher {
                     self.self_update_progress = None;
                     match result {
                         Ok(outcome) => {
+                            #[cfg(target_os = "android")]
+                            {
+                                let ver = self
+                                    .self_update
+                                    .as_ref()
+                                    .and_then(|u| u.latest.as_ref())
+                                    .map(|l| l.version.as_str())
+                                    .unwrap_or("latest");
+                                let apk_name = format!("UNA-Flash-{ver}-Android.apk");
+                                if let Err(err) = self.mobile.export_apk(&outcome.path, &apk_name) {
+                                    self.self_update_error = Some(format!("{err:#}"));
+                                } else {
+                                    self.self_update_error = None;
+                                }
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                self.self_update_error = None;
+                            }
                             self.self_update_saved = Some(outcome.path);
-                            self.self_update_error = None;
                         }
                         Err(err) => {
                             self.self_update_error = Some(format!("{err:#}"));
@@ -965,6 +981,7 @@ impl Flasher {
                         }
                     }
                 }
+                #[cfg(not(target_os = "android"))]
                 Event::AxeBootloaderDone(result) => {
                     self.axe.busy = false;
                     match result {

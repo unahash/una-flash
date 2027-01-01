@@ -2,16 +2,38 @@ plugins {
     id 'com.android.application' version '8.8.2'
 }
 
+def readCargoVersion = {
+    def toml = file('../crates/una-flash-ui/Cargo.toml').getText('UTF-8')
+    def matcher = (toml =~ /(?m)^version\s*=\s*"([^"]+)"/)
+    if (!matcher.find()) {
+        throw new GradleException('Failed to read version from ../crates/una-flash-ui/Cargo.toml')
+    }
+    return matcher.group(1)
+}
+
+def resolvedVersionName = (findProperty('unaFlashVersion') ?: readCargoVersion()).toString().trim()
+def semverCore = resolvedVersionName.split('-', 2)[0].tokenize('.')
+if (semverCore.size() < 3) {
+    throw new GradleException("Invalid SemVer version '${resolvedVersionName}' for Android versionCode")
+}
+def computedVersionCode =
+    semverCore[0].toInteger() * 10000 +
+    semverCore[1].toInteger() * 100 +
+    semverCore[2].toInteger()
+def resolvedVersionCode = (findProperty('unaFlashVersionCode') ?: computedVersionCode).toInteger()
+def resolvedCompileSdk = (findProperty('compileSdk') ?: 35).toInteger()
+def resolvedBuildTools = (findProperty('buildToolsVersion') ?: '35.0.0').toString()
+
 android {
     namespace 'com.unahash.flash'
-    compileSdk 35
-    buildToolsVersion '35.0.0'
+    compileSdk resolvedCompileSdk
+    buildToolsVersion resolvedBuildTools
     defaultConfig {
         applicationId 'com.unahash.flash'
         minSdk 26
         targetSdk 35
-        versionCode 3
-        versionName '0.2.1'
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
 

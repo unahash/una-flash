@@ -508,4 +508,47 @@ impl Mobile {
         }
         result
     }
+
+    pub fn open_url(&self, url: &str) -> Result<()> {
+        ensure!(
+            url.starts_with("https://"),
+            "Only HTTPS URLs can be opened externally."
+        );
+        self.call(|env, obj| {
+            let target = env.new_string(url)?;
+            env.call_method(
+                obj,
+                "openUrl",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&target)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn export_apk(&self, source: &Path, file_name: &str) -> Result<()> {
+        ensure!(source.is_file(), "Downloaded APK file is missing.");
+        ensure!(
+            Path::new(file_name).components().count() == 1 && file_name.ends_with(".apk"),
+            "Invalid APK file name."
+        );
+        let mut destination = tempfile::NamedTempFile::new_in(&self.cache)?;
+        std::io::copy(&mut fs::File::open(source)?, destination.as_file_mut())?;
+        let (_, path) = destination.keep().context("Failed to stage APK export.")?;
+        let result = self.call(|env, obj| {
+            let src = env.new_string(path.to_string_lossy())?;
+            let name = env.new_string(file_name)?;
+            env.call_method(
+                obj,
+                "exportApk",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&src), JValue::Object(&name)],
+            )?;
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
 }

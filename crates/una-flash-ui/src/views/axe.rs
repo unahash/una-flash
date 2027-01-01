@@ -2,10 +2,12 @@ use crate::app::{AxeCatalogState, AxeDownloadTarget, Flasher};
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
 use crate::i18n::strings;
+#[cfg(not(target_os = "android"))]
+use crate::model::AxeUsbMode;
 #[cfg(target_os = "android")]
 use crate::model::FileSlot;
 use crate::model::{
-    compare_esp32_releases_desc, AxeFileSlot, AxeFlashMethod, AxeUsbMode, ChannelFilter, SourceMode,
+    compare_esp32_releases_desc, AxeFileSlot, AxeFlashMethod, ChannelFilter, SourceMode,
 };
 use crate::theme;
 use eframe::egui;
@@ -208,9 +210,10 @@ impl Flasher {
         let mut download_req: Option<(Esp32Release, AxeDownloadTarget)> = None;
         for (idx, release) in releases.iter().enumerate() {
             let is_selected = self.axe.selected_release_id.as_deref() == Some(release.id.as_str());
+            let is_recommended = idx == 0 && release.channel.eq_ignore_ascii_case("stable");
             let frame = if is_selected && self.axe.has_ready_firmware() {
                 theme::success_frame()
-            } else if idx == 0 {
+            } else if is_recommended {
                 theme::selected_orange_frame()
             } else {
                 theme::surface_frame()
@@ -226,7 +229,7 @@ impl Flasher {
                             .strong(),
                     );
                     theme::channel_pill(ui, &release.channel);
-                    if idx == 0 {
+                    if is_recommended {
                         theme::badge_pill(ui, s.recommended, theme::ORANGE_TINT, theme::ORANGE);
                     }
                     if is_selected && self.axe.has_ready_firmware() {

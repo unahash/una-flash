@@ -47,6 +47,8 @@ impl Flasher {
         let s = strings(self.lang);
         let mut open = true;
         let mut start_dl = false;
+        #[cfg(target_os = "android")]
+        let mut open_external_url = false;
         egui::Window::new(format!("{} v{}", s.update_modal_title, latest.version))
             .open(&mut open)
             .collapsible(false)
@@ -116,12 +118,31 @@ impl Flasher {
                     {
                         start_dl = true;
                     }
+                    #[cfg(not(target_os = "android"))]
                     ui.hyperlink_to(
                         RichText::new(s.open_link).size(12.0).color(theme::ORANGE),
                         &latest.url,
                     );
+                    #[cfg(target_os = "android")]
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(s.open_link).size(12.0).color(theme::ORANGE),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        open_external_url = true;
+                    }
                 });
             });
+        #[cfg(target_os = "android")]
+        if open_external_url {
+            if let Err(err) = self.mobile.open_url(&latest.url) {
+                self.self_update_error = Some(format!("{err:#}"));
+            }
+        }
         if start_dl {
             self.start_self_update_download(latest, ctx);
         }

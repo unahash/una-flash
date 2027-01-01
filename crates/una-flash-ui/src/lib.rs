@@ -13,7 +13,7 @@ mod theme;
 mod views;
 mod worker;
 
-use app::{AxeCatalogState, CatalogState, Flasher};
+use app::{AxeCatalogState, CatalogState, FamilyCatalogState, Flasher};
 use eframe::egui;
 use egui::{Align, Layout, Margin, Stroke, Vec2};
 use i18n::strings;
@@ -77,12 +77,16 @@ impl eframe::App for Flasher {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ctx);
         let s = strings(self.lang);
         #[cfg(not(target_os = "android"))]
         let busy_bg = self.sd_busy;
         #[cfg(target_os = "android")]
         let busy_bg = false;
+        let any_family_loading = self
+            .asic_families
+            .values()
+            .any(|state| matches!(state, FamilyCatalogState::Loading));
         if self.busy
             || self.reboot_busy
             || self.axe.busy
@@ -91,6 +95,7 @@ impl eframe::App for Flasher {
             || self.axe_download.is_some()
             || self.self_update_progress.is_some()
             || matches!(self.catalog_state, CatalogState::Loading)
+            || any_family_loading
             || matches!(self.axe_catalog_state, AxeCatalogState::Loading)
             || self.copied_error_at.is_some()
             || self.copied_pubkey_at.is_some()

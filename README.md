@@ -24,7 +24,7 @@ UNA Flash is a GUI-only installer that flashes verified [UNA OS](https://github.
 
 - Pure-Rust embedded SSH client (`russh` + `ring`, no OpenSSL dependency) for Antminer Z15 series.
 - Built-in ESP32-S3 flashing via COM / USB-C serial (Full Merged `0x0` or 3-part Preserve NVS) and Wi-Fi HTTP OTA for Bitaxe / NerdQAxe++.
-- Strict Ed25519 cryptographic signature verification for release catalogs (`catalog-v1.json`, `catalog-v2.json`, `una-axe.json`, `unaflash.json`) and manual-NAND archives.
+- Strict Ed25519 cryptographic signature verification for split release catalogs (`index.json`, `asic-<family>.json`, `una-axe.json`, `unaflash.json`) and manual-NAND archives.
 - Atomic controller-side NAND transactions with live `mtd1` backup, full readback SHA-256 verification, and automatic rollback on write failure.
 - Safe FAT32 SD card preparation with removable-volume detection, symlink rejection, and non-empty directory protection.
 
@@ -56,7 +56,7 @@ UNA Flash is a GUI-only installer that flashes verified [UNA OS](https://github.
         <li><strong>Auto-rollback:</strong> restores the original NAND image automatically on any write error.</li>
       </ul>
       <strong>UNA Axe — Bitaxe / NerdQAxe++ (ESP32-S3: COM / USB-C &amp; Wi-Fi OTA)</strong>
-      <p>Selecting any Bitaxe, NerdQAxe++, or Gamma Hex model in the unified Model dropdown automatically switches UNA Flash to the Ed25519-signed <code>/releases/una-axe.json</code> catalog and ESP32-S3 flashing controls.</p>
+      <p>Selecting any Bitaxe, NerdQAxe++, or Gamma Hex model in the unified Model dropdown lazily loads the Ed25519-signed <code>una-axe.json</code> catalog section and switches to ESP32-S3 flashing controls.</p>
       <ul>
         <li><strong>COM / USB-C Serial (default on desktop):</strong> flash a <em>Full Merged (0x0)</em> factory image or <em>3-part Preserve NVS</em> (bootloader <code>0x0</code>, partition table <code>0x8000</code>, app <code>0x20000</code>) to keep Wi-Fi and miner settings.</li>
         <li><strong>Wi-Fi HTTP OTA:</strong> check device info and upload verified app <code>.bin</code> images over HTTP on both desktop and Android.</li>
@@ -89,7 +89,7 @@ UNA Flash pins the official UNA release catalog Ed25519 public key (`RELEASE_CAT
 - Allowed catalog origins: `https://hub.unahash.com` and `https://unahash.com` (plus `http://127.0.0.1` for local mock testing).
 - Allowed artifact download host: `https://hub.unahash.com` (OCI blob paths `/v2/<repo>/blobs/sha256:<digest>`).
 - HTTP redirects are disabled (`max_redirects(0)`), and response sizes are strictly bounded (catalogs <= 2 MiB, firmware archives <= 96 MiB).
-- `catalog-v1.json`, `catalog-v2.json`, `una-axe.json`, and `unaflash.json` are fetched directly from the OCI catalog index (`https://hub.unahash.com/v2/una/catalog/index/manifests/latest`) and verified by OCI layer size, SHA-256 digest, and Ed25519 JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
+- Split Catalog v3 (`index.json`, per-family `asic-<family>.json`, `una-axe.json`, and `unaflash.json`) is fetched directly from the OCI catalog index (`https://hub.unahash.com/v2/una/catalog/index/manifests/latest`) with lazy per-family loading and verified by OCI layer size, SHA-256 digest against `index.json`, and Ed25519 JSON envelope (`{"signed": "<payload>", "signature": "<128-hex>"}`). Missing or invalid signatures fail closed.
 
 ### Local Manual-NAND ZIP Verification
 
@@ -116,7 +116,7 @@ The GUI SD picker enforces:
 ## Using UNA Flash GUI
 
 1. **Antminer Z15 / Z15e / Z15j:** pick an Antminer model in **1 Firmware**, download a verified `manual-nand` ZIP from the signed catalog (or select a Local ZIP), enter SSH credentials in **2 Connect**, run **Check ASIC**, and click **Flash UNA OS**. Legacy third-party firmware config files on `/config` are backed up locally (`~/.local/state/una-flash/backups`) and verified before removal.
-2. **UNA Axe (ESP32-S3: NerdQAxe++, Bitaxe Gamma, Gamma Hex):** pick any Bitaxe / NerdQAxe++ model in **1 Firmware**. Card 2 automatically switches to **COM / USB** (default on desktop) or **Wi-Fi OTA (HTTP)**. Download a verified release from `/releases/una-axe.json` (or pick local `.bin` files in **Local .bin**), choose **Full image (0x0 — merged)** or **Keep Wi-Fi & config (3-part)**, select the COM port (or device IP), and click **Flash UNA Axe**.
+2. **UNA Axe (ESP32-S3: NerdQAxe++, Bitaxe Gamma, Gamma Hex):** pick any Bitaxe / NerdQAxe++ model in **1 Firmware**. Card 2 automatically switches to **COM / USB** (default on desktop) or **Wi-Fi OTA (HTTP)**. Download a verified release from the lazily loaded `una-axe.json` catalog section (or pick local `.bin` files in **Local .bin**), choose **Full image (0x0 — merged)** or **Keep Wi-Fi & config (3-part)**, select the COM port (or device IP), and click **Flash UNA Axe**.
 
 ## Internal Release Verification Helper
 

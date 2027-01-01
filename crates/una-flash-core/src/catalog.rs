@@ -18,10 +18,9 @@ pub const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_FIRMWARE_BYTES: u64 = 96 * 1024 * 1024;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const CATALOG_PATH: &str = "/releases/catalog-v2.json";
-const CATALOG_V1_PATH: &str = "/releases/catalog-v1.json";
-pub const UNA_AXE_CATALOG_PATH: &str = "/releases/una-axe.json";
-const UNAFLASH_PATH: &str = "/unaflash.json";
+pub const CATALOG_INDEX_PATH: &str = "/catalog/index.json";
+pub const UNA_AXE_CATALOG_PATH: &str = "/catalog/una-axe.json";
+pub const UNAFLASH_PATH: &str = "/catalog/unaflash.json";
 
 const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
@@ -59,63 +58,123 @@ fn oci_manifest_cache() -> &'static Mutex<ManifestCacheMap> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogV1Model {
-    pub id: String,
-    pub name: String,
+pub struct CatalogSectionRef {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    pub layer: String,
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualNandRelease {
-    pub id: String,
-    #[serde(rename = "modelId")]
-    pub model_id: String,
-    pub version: String,
-    pub channel: String,
-    pub kind: String,
+pub struct CatalogIndex {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    #[serde(rename = "generatedAt", default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub sections: BTreeMap<String, CatalogSectionRef>,
+}
+
+impl CatalogIndex {
+    pub fn asic_sections(&self) -> Vec<(&str, &CatalogSectionRef)> {
+        self.sections
+            .iter()
+            .filter(|(_, section)| section.kind.eq_ignore_ascii_case("asic"))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect()
+    }
+
+    pub fn section_for_asic_family(&self, family: &str) -> Option<&CatalogSectionRef> {
+        let key = format!("asic-{}", family.to_ascii_lowercase());
+        if let Some(section) = self.sections.get(&key) {
+            if section.kind.eq_ignore_ascii_case("asic") {
+                return Some(section);
+            }
+        }
+        self.sections.values().find(|section| {
+            section.kind.eq_ignore_ascii_case("asic")
+                && section
+                    .family
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(family))
+        })
+    }
+
+    pub fn family_for_model(&self, model_id: &str) -> Option<&str> {
+        for (key, section) in self.asic_sections() {
+            if section
+                .models
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(model_id))
+            {
+                return section
+                    .family
+                    .as_deref()
+                    .or_else(|| key.strip_prefix("asic-"));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
     pub url: String,
     pub sha256: String,
     pub size: u64,
-    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
-    pub oci_ref: Option<String>,
-}
-
-impl ManualNandRelease {
-    pub fn matches_model(&self, model_id: &str) -> bool {
-        self.model_id.eq_ignore_ascii_case(model_id)
-    }
-
-    pub fn model_label<'a>(&'a self, models: &'a [CatalogV1Model]) -> &'a str {
-        models
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(&self.model_id))
-            .map(|m| m.name.as_str())
-            .unwrap_or(&self.model_id)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogV1 {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
+pub struct AsicChannelRelease {
+    pub version: String,
     #[serde(default)]
-    pub models: Vec<CatalogV1Model>,
-    #[serde(default)]
-    pub releases: Vec<ManualNandRelease>,
+    pub release: u64,
+    #[serde(rename = "publishedAt", default)]
+    pub published_at: String,
+    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
+    #[serde(rename = "manualNand")]
+    pub manual_nand: ArtifactRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs: Option<ArtifactRef>,
 }
 
-impl CatalogV1 {
-    pub fn filter_by_model(&self, model_id: &str) -> Self {
-        let releases = self
-            .releases
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsicFamilyCatalog {
+    #[serde(rename = "schemaVersion")]
+    pub schema_version: u32,
+    pub family: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(rename = "ociRepo", default)]
+    pub oci_repo: String,
+    #[serde(default)]
+    pub channels: BTreeMap<String, AsicChannelRelease>,
+}
+
+impl AsicFamilyCatalog {
+    /// Return channel releases ordered with `stable` first, then `rc`, then any remaining channels.
+    pub fn ordered_releases(&self) -> Vec<(&str, &AsicChannelRelease)> {
+        let mut entries: Vec<(&str, &AsicChannelRelease)> = self
+            .channels
             .iter()
-            .filter(|r| r.matches_model(model_id))
-            .cloned()
+            .map(|(ch, rel)| (ch.as_str(), rel))
             .collect();
-        Self {
-            schema_version: self.schema_version,
-            models: self.models.clone(),
-            releases,
-        }
+        entries.sort_by(|(ch_a, _), (ch_b, _)| {
+            channel_rank(ch_a)
+                .cmp(&channel_rank(ch_b))
+                .then_with(|| ch_a.cmp(ch_b))
+        });
+        entries
     }
 }
 
@@ -159,156 +218,6 @@ pub struct Esp32Catalog {
     pub models: Vec<Esp32Model>,
     #[serde(default)]
     pub releases: Vec<Esp32Release>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogModel {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "familyId", default)]
-    pub family_id: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TargetRef {
-    #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(rename = "familyId", default, skip_serializing_if = "Option::is_none")]
-    pub family_id: Option<String>,
-}
-
-impl TargetRef {
-    pub fn matches_model(&self, model_id: &str, models: &[CatalogModel]) -> bool {
-        if let Some(ref target_model) = self.model_id {
-            if target_model.eq_ignore_ascii_case(model_id) {
-                return true;
-            }
-        }
-        if let Some(ref target_family) = self.family_id {
-            if let Some(model) = models.iter().find(|m| m.id.eq_ignore_ascii_case(model_id)) {
-                return model.family_id.eq_ignore_ascii_case(target_family);
-            }
-        }
-        false
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Artifact {
-    #[serde(default)]
-    pub scope: String,
-    pub channel: String,
-    #[serde(default)]
-    pub component: String,
-    #[serde(default)]
-    pub release: u64,
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoreVersion {
-    pub id: String,
-    pub version: String,
-    pub artifact: Artifact,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FirmwareRelease {
-    pub id: String,
-    #[serde(rename = "coreVersionId", default)]
-    pub core_version_id: String,
-    #[serde(default)]
-    pub target: TargetRef,
-    pub version: String,
-    pub channel: String,
-    pub kind: String,
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-    #[serde(rename = "ociRef", default, skip_serializing_if = "Option::is_none")]
-    pub oci_ref: Option<String>,
-}
-
-impl FirmwareRelease {
-    pub fn matches_model(&self, model_id: &str, models: &[CatalogModel]) -> bool {
-        self.target.matches_model(model_id, models)
-    }
-
-    pub fn target_label<'a>(&'a self, models: &'a [CatalogModel]) -> &'a str {
-        if let Some(ref model_id) = self.target.model_id {
-            if let Some(m) = models.iter().find(|m| m.id == *model_id) {
-                return &m.name;
-            }
-            return model_id;
-        }
-        if let Some(ref family_id) = self.target.family_id {
-            return family_id;
-        }
-        "unknown"
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModuleRelease {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    #[serde(rename = "coreVersionIds", default)]
-    pub core_version_ids: Vec<String>,
-    #[serde(default)]
-    pub targets: Vec<TargetRef>,
-    pub artifact: Artifact,
-}
-
-impl ModuleRelease {
-    pub fn matches_model(&self, model_id: &str, models: &[CatalogModel]) -> bool {
-        if self.targets.is_empty() {
-            return true;
-        }
-        self.targets
-            .iter()
-            .any(|target| target.matches_model(model_id, models))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogV2 {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(default)]
-    pub models: Vec<CatalogModel>,
-    #[serde(rename = "coreVersions", default)]
-    pub core_versions: Vec<CoreVersion>,
-    #[serde(default)]
-    pub firmwares: Vec<FirmwareRelease>,
-    #[serde(default)]
-    pub modules: Vec<ModuleRelease>,
-}
-
-impl CatalogV2 {
-    pub fn filter_by_model(&self, model_id: &str) -> Self {
-        let firmwares = self
-            .firmwares
-            .iter()
-            .filter(|f| f.matches_model(model_id, &self.models))
-            .cloned()
-            .collect();
-        let modules = self
-            .modules
-            .iter()
-            .filter(|m| m.matches_model(model_id, &self.models))
-            .cloned()
-            .collect();
-        Self {
-            schema_version: self.schema_version,
-            models: self.models.clone(),
-            core_versions: self.core_versions.clone(),
-            firmwares,
-            modules,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -882,6 +791,15 @@ fn invalidate_oci_manifest_cache(cache_key: &str) {
     }
 }
 
+/// Clear any cached OCI catalog index manifest for `origin` (used on manual refresh).
+pub fn invalidate_catalog_cache(origin: &str) {
+    if let Ok((base, _)) = validate_origin(origin) {
+        if let Some(oci_base) = use_oci_index(&base) {
+            invalidate_oci_manifest_cache(oci_base.as_str());
+        }
+    }
+}
+
 fn fetch_oci_manifest(oci_base: &Url) -> Result<OciIndexManifest> {
     let cache_key = oci_base.as_str().to_owned();
     if let Ok(guard) = oci_manifest_cache().lock() {
@@ -1008,74 +926,147 @@ fn fetch_catalog_envelope(
     Ok((bytes, allow_loopback))
 }
 
-fn validate_catalog(catalog: &CatalogV2, allow_loopback: bool) -> Result<()> {
+fn validate_safe_layer_name(layer: &str) -> Result<()> {
     ensure!(
-        catalog.schema_version == 2,
-        "Unsupported catalog schemaVersion {} (expected 2)",
-        catalog.schema_version
+        !layer.is_empty()
+            && !layer.contains('/')
+            && !layer.contains("..")
+            && layer.ends_with(".json")
+            && layer
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "Invalid catalog section layer name: {layer}"
     );
-    for core in &catalog.core_versions {
+    Ok(())
+}
+
+fn validate_catalog_index(index: &CatalogIndex) -> Result<()> {
+    ensure!(
+        index.schema_version == 3,
+        "Unsupported catalog index schemaVersion {} (expected 3)",
+        index.schema_version
+    );
+    for (name, section) in &index.sections {
+        validate_safe_layer_name(&section.layer)?;
+        validate_safe_path(&section.path)?;
         ensure!(
-            is_lowercase_sha256(&core.artifact.sha256),
-            "Invalid SHA-256 in coreVersion {}",
-            core.id
+            is_lowercase_sha256(&section.sha256),
+            "Invalid SHA-256 in catalog index section '{name}'"
         );
         ensure!(
-            core.artifact.size > 0 && core.artifact.size <= MAX_FIRMWARE_BYTES,
-            "Invalid size in coreVersion {}",
-            core.id
+            section.size > 0 && section.size <= MAX_CATALOG_BYTES,
+            "Invalid size {} in catalog index section '{name}'",
+            section.size
         );
-        validate_download_url(&core.artifact.url, false, allow_loopback)?;
-    }
-    for fw in &catalog.firmwares {
-        ensure!(
-            is_lowercase_sha256(&fw.sha256),
-            "Invalid SHA-256 in firmware {}",
-            fw.id
-        );
-        ensure!(
-            fw.size > 0 && fw.size <= MAX_FIRMWARE_BYTES,
-            "Invalid size in firmware {}",
-            fw.id
-        );
-        validate_download_url(&fw.url, false, allow_loopback)?;
-    }
-    for module in &catalog.modules {
-        ensure!(
-            is_lowercase_sha256(&module.artifact.sha256),
-            "Invalid SHA-256 in module {}",
-            module.id
-        );
-        ensure!(
-            module.artifact.size > 0 && module.artifact.size <= MAX_FIRMWARE_BYTES,
-            "Invalid size in module {}",
-            module.id
-        );
-        validate_download_url(&module.artifact.url, false, allow_loopback)?;
+        if section.kind.eq_ignore_ascii_case("asic") {
+            let family = section
+                .family
+                .as_deref()
+                .filter(|f| {
+                    !f.is_empty()
+                        && f.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                })
+                .ok_or_else(|| anyhow!("Invalid or missing family in ASIC section '{name}'"))?;
+            let expected_key = format!("asic-{family}");
+            ensure!(
+                name.eq_ignore_ascii_case(&expected_key),
+                "ASIC catalog section key '{name}' does not match family '{family}'"
+            );
+        }
     }
     Ok(())
 }
 
-fn validate_catalog_v1(catalog: &CatalogV1, allow_loopback: bool) -> Result<()> {
+fn validate_artifact_ref(
+    artifact: &ArtifactRef,
+    label: &str,
+    family: &str,
+    channel: &str,
+    allow_loopback: bool,
+) -> Result<()> {
     ensure!(
-        catalog.schema_version == 1,
-        "Unsupported catalog-v1 schemaVersion {} (expected 1)",
+        is_lowercase_sha256(&artifact.sha256),
+        "Invalid SHA-256 in ASIC family '{family}' channel '{channel}' ({label})"
+    );
+    ensure!(
+        artifact.size > 0 && artifact.size <= MAX_FIRMWARE_BYTES,
+        "Invalid size {} in ASIC family '{family}' channel '{channel}' ({label})",
+        artifact.size
+    );
+    validate_download_url(&artifact.url, false, allow_loopback)?;
+    Ok(())
+}
+
+fn validate_asic_family_catalog(
+    catalog: &AsicFamilyCatalog,
+    expected_family: &str,
+    allow_loopback: bool,
+) -> Result<()> {
+    ensure!(
+        catalog.schema_version == 3,
+        "Unsupported ASIC family catalog schemaVersion {} (expected 3)",
         catalog.schema_version
     );
-    for release in &catalog.releases {
+    ensure!(
+        catalog.family.eq_ignore_ascii_case(expected_family),
+        "ASIC family mismatch: expected '{expected_family}', got '{}'",
+        catalog.family
+    );
+    for (channel, rel) in &catalog.channels {
         ensure!(
-            is_lowercase_sha256(&release.sha256),
-            "Invalid SHA-256 in manual-nand release {}",
-            release.id
+            !rel.version.trim().is_empty(),
+            "Empty version in ASIC family '{}' channel '{channel}'",
+            catalog.family
         );
-        ensure!(
-            release.size > 0 && release.size <= MAX_FIRMWARE_BYTES,
-            "Invalid size in manual-nand release {}",
-            release.id
-        );
-        validate_download_url(&release.url, false, allow_loopback)?;
+        validate_artifact_ref(
+            &rel.manual_nand,
+            "manualNand",
+            &catalog.family,
+            channel,
+            allow_loopback,
+        )?;
+        if let Some(ref rootfs) = rel.rootfs {
+            validate_artifact_ref(rootfs, "rootfs", &catalog.family, channel, allow_loopback)?;
+        }
     }
     Ok(())
+}
+
+fn fetch_verified_section_envelope(
+    origin: &str,
+    section: &CatalogSectionRef,
+    section_name: &str,
+) -> Result<(Vec<u8>, bool)> {
+    validate_safe_layer_name(&section.layer)?;
+    validate_safe_path(&section.path)?;
+    ensure!(
+        is_lowercase_sha256(&section.sha256),
+        "Invalid SHA-256 in catalog index for section '{section_name}'"
+    );
+    ensure!(
+        section.size > 0 && section.size <= MAX_CATALOG_BYTES,
+        "Invalid size {} in catalog index for section '{section_name}'",
+        section.size
+    );
+    let (bytes, allow_loopback) = fetch_catalog_envelope(origin, &section.path, &section.layer)?;
+    if bytes.len() as u64 != section.size {
+        invalidate_catalog_cache(origin);
+        anyhow::bail!(
+            "Catalog section '{section_name}' size mismatch against index.json: expected {}, got {}",
+            section.size,
+            bytes.len()
+        );
+    }
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if actual_sha != section.sha256 {
+        invalidate_catalog_cache(origin);
+        anyhow::bail!(
+            "Catalog section '{section_name}' SHA-256 mismatch against index.json: expected {}, got {actual_sha}",
+            section.sha256
+        );
+    }
+    Ok((bytes, allow_loopback))
 }
 
 fn validate_esp32_artifact(
@@ -1153,17 +1144,94 @@ fn validate_esp32_catalog(catalog: &Esp32Catalog, allow_loopback: bool) -> Resul
     Ok(())
 }
 
-pub fn fetch_esp32_catalog(origin: &str) -> Result<Esp32Catalog> {
+pub fn fetch_catalog_index(origin: &str) -> Result<CatalogIndex> {
     let key = crate::signing::release_catalog_verifying_key()?;
-    fetch_esp32_catalog_with_key(origin, &key)
+    fetch_catalog_index_with_key(origin, &key)
+}
+
+pub fn fetch_catalog_index_with_key(
+    origin: &str,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+) -> Result<CatalogIndex> {
+    let (bytes, _allow_loopback) =
+        fetch_catalog_envelope(origin, CATALOG_INDEX_PATH, "index.json")?;
+    let verified =
+        crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
+            .context("index.json failed Ed25519 signature verification")?;
+    let index: CatalogIndex =
+        serde_json::from_slice(&verified).context("Failed parsing index.json")?;
+    validate_catalog_index(&index)?;
+    Ok(index)
+}
+
+pub fn fetch_asic_family_catalog(
+    origin: &str,
+    index: &CatalogIndex,
+    family: &str,
+) -> Result<AsicFamilyCatalog> {
+    let key = crate::signing::release_catalog_verifying_key()?;
+    fetch_asic_family_catalog_with_key(origin, index, family, &key)
+}
+
+pub fn fetch_asic_family_catalog_with_key(
+    origin: &str,
+    index: &CatalogIndex,
+    family: &str,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+) -> Result<AsicFamilyCatalog> {
+    let family_lower = family.trim().to_ascii_lowercase();
+    let section_name = format!("asic-{family_lower}");
+    let section = index
+        .section_for_asic_family(&family_lower)
+        .ok_or_else(|| anyhow!("Catalog index does not contain ASIC family '{family_lower}'"))?;
+    let (bytes, allow_loopback) = fetch_verified_section_envelope(origin, section, &section_name)?;
+    let verified =
+        crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
+            .with_context(|| format!("{} failed Ed25519 signature verification", section.layer))?;
+    let catalog: AsicFamilyCatalog = serde_json::from_slice(&verified)
+        .with_context(|| format!("Failed parsing {}", section.layer))?;
+    validate_asic_family_catalog(&catalog, &family_lower, allow_loopback)?;
+    Ok(catalog)
+}
+
+pub fn download_artifact_ref(
+    artifact: &ArtifactRef,
+    cache_dir: &Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<DownloadOutcome> {
+    download_verified_detailed(
+        &artifact.url,
+        &artifact.sha256,
+        artifact.size,
+        cache_dir,
+        progress,
+    )
+}
+
+pub fn fetch_esp32_catalog(origin: &str, index: Option<&CatalogIndex>) -> Result<Esp32Catalog> {
+    let key = crate::signing::release_catalog_verifying_key()?;
+    fetch_esp32_catalog_with_key(origin, index, &key)
 }
 
 pub fn fetch_esp32_catalog_with_key(
     origin: &str,
+    index: Option<&CatalogIndex>,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<Esp32Catalog> {
-    let (bytes, allow_loopback) =
-        fetch_catalog_envelope(origin, UNA_AXE_CATALOG_PATH, "una-axe.json")?;
+    let (bytes, allow_loopback) = if let Some(idx) = index {
+        let section = idx
+            .sections
+            .get("una-axe")
+            .or_else(|| {
+                idx.sections
+                    .values()
+                    .find(|s| s.kind.eq_ignore_ascii_case("axe"))
+            })
+            .ok_or_else(|| anyhow!("Catalog index does not contain 'una-axe' section"))?;
+        fetch_verified_section_envelope(origin, section, "una-axe")?
+    } else {
+        fetch_catalog_envelope(origin, UNA_AXE_CATALOG_PATH, "una-axe.json")?
+    };
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("una-axe.json failed Ed25519 signature verification")?;
@@ -1187,69 +1255,30 @@ pub fn download_esp32_artifact(
     )
 }
 
-pub fn fetch_manual_nand_catalog(origin: &str) -> Result<CatalogV1> {
+pub fn fetch_flash_releases(origin: &str, index: Option<&CatalogIndex>) -> Result<FlashReleases> {
     let key = crate::signing::release_catalog_verifying_key()?;
-    fetch_manual_nand_catalog_with_key(origin, &key)
-}
-
-pub fn fetch_manual_nand_catalog_with_key(
-    origin: &str,
-    verifying_key: &ed25519_dalek::VerifyingKey,
-) -> Result<CatalogV1> {
-    let (bytes, allow_loopback) =
-        fetch_catalog_envelope(origin, CATALOG_V1_PATH, "catalog-v1.json")?;
-    let verified =
-        crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
-            .context("catalog-v1.json failed Ed25519 signature verification")?;
-    let catalog: CatalogV1 =
-        serde_json::from_slice(&verified).context("Failed parsing catalog-v1.json")?;
-    validate_catalog_v1(&catalog, allow_loopback)?;
-    Ok(catalog)
-}
-
-pub fn download_manual_nand_release(
-    release: &ManualNandRelease,
-    cache_dir: &Path,
-    progress: impl FnMut(u64, u64),
-) -> Result<DownloadOutcome> {
-    download_verified_detailed(
-        &release.url,
-        &release.sha256,
-        release.size,
-        cache_dir,
-        progress,
-    )
-}
-
-pub fn fetch_catalog(origin: &str) -> Result<CatalogV2> {
-    let key = crate::signing::release_catalog_verifying_key()?;
-    fetch_catalog_with_key(origin, &key)
-}
-
-pub fn fetch_catalog_with_key(
-    origin: &str,
-    verifying_key: &ed25519_dalek::VerifyingKey,
-) -> Result<CatalogV2> {
-    let (bytes, allow_loopback) = fetch_catalog_envelope(origin, CATALOG_PATH, "catalog-v2.json")?;
-    let verified =
-        crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
-            .context("catalog-v2.json failed Ed25519 signature verification")?;
-    let catalog: CatalogV2 =
-        serde_json::from_slice(&verified).context("Failed parsing catalog-v2.json")?;
-    validate_catalog(&catalog, allow_loopback)?;
-    Ok(catalog)
-}
-
-pub fn fetch_flash_releases(origin: &str) -> Result<FlashReleases> {
-    let key = crate::signing::release_catalog_verifying_key()?;
-    fetch_flash_releases_with_key(origin, &key)
+    fetch_flash_releases_with_key(origin, index, &key)
 }
 
 pub fn fetch_flash_releases_with_key(
     origin: &str,
+    index: Option<&CatalogIndex>,
     verifying_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<FlashReleases> {
-    let (bytes, allow_loopback) = fetch_catalog_envelope(origin, UNAFLASH_PATH, "unaflash.json")?;
+    let (bytes, allow_loopback) = if let Some(idx) = index {
+        let section = idx
+            .sections
+            .get("unaflash")
+            .or_else(|| {
+                idx.sections
+                    .values()
+                    .find(|s| s.kind.eq_ignore_ascii_case("tool"))
+            })
+            .ok_or_else(|| anyhow!("Catalog index does not contain 'unaflash' section"))?;
+        fetch_verified_section_envelope(origin, section, "unaflash")?
+    } else {
+        fetch_catalog_envelope(origin, UNAFLASH_PATH, "unaflash.json")?
+    };
     let verified =
         crate::signing::verify_signed_envelope(&bytes, verifying_key, MAX_CATALOG_BYTES as usize)
             .context("unaflash.json failed Ed25519 signature verification")?;
@@ -1546,154 +1575,219 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    const LIVE_CATALOG_SAMPLE: &str = r#"{
-      "schemaVersion": 2,
-      "models": [
-        { "familyId": "z15", "id": "z15e", "name": "Antminer Z15e" },
-        { "familyId": "z15", "id": "z15", "name": "Antminer Z15" }
-      ],
-      "coreVersions": [
-        {
-          "id": "z15e-pilot-core-r78",
-          "version": "0.8.50-dev.1",
-          "artifact": {
-            "channel": "nightly",
-            "component": "web",
-            "release": 78,
-            "scope": "z15e-una-os-pilot",
-            "sha256": "6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407",
-            "size": 3399168,
-            "url": "https://hub.unahash.com/v2/una/os/web/blobs/sha256:6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407"
-          }
-        }
-      ],
-      "firmwares": [
-        {
-          "id": "z15e-stable-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "coreVersionId": "z15e-pilot-core-r78",
-          "target": { "modelId": "z15e" },
-          "version": "2.0.0",
-          "channel": "stable",
-          "kind": "manual-nand",
-          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0",
-          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "size": 12345678
-        }
-      ],
-      "modules": [
-        {
-          "id": "z15e-pilot-telemetry-r79",
-          "name": "Telemetry (Z15e pilot)",
-          "version": "0.1.0",
-          "coreVersionIds": ["z15e-pilot-core-r78"],
-          "targets": [{ "modelId": "z15e" }],
-          "artifact": {
-            "channel": "nightly",
-            "component": "telemetry",
-            "release": 79,
-            "scope": "z15e-una-os-pilot",
+    const LIVE_ASIC_Z15_SAMPLE: &str = r#"{
+      "schemaVersion": 3,
+      "family": "z15",
+      "scope": "z15",
+      "models": ["z15", "z15e", "z15j"],
+      "ociRepo": "una/firmwares/z15",
+      "channels": {
+        "rc": {
+          "version": "2.2.0-rc.1",
+          "release": 25,
+          "publishedAt": "2027-01-01T10:15:00Z",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.2.0-rc.1",
+          "manualNand": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
+            "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
+            "size": 25636724
+          },
+          "rootfs": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2",
             "sha256": "e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2",
-            "size": 793088,
-            "url": "https://hub.unahash.com/v2/una/os/telemetry/blobs/sha256:e83607ee501245ef75821714563b728c457f3f82fcd696e48638747e2b5dace2"
+            "size": 24900000
+          }
+        },
+        "stable": {
+          "version": "2.1.0",
+          "release": 22,
+          "publishedAt": "2026-12-28T12:00:00Z",
+          "ociRef": "hub.unahash.com/una/firmwares/z15:2.1.0",
+          "manualNand": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 25484941
+          },
+          "rootfs": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407",
+            "sha256": "6fbbc08ac0d8829ac8b2acf657e1c263f9722143e6deedd828563023e2cad407",
+            "size": 24739840
           }
         }
-      ]
+      }
     }"#;
 
-    const LIVE_CATALOG_V1_SAMPLE: &str = r#"{
-      "schemaVersion": 1,
-      "models": [
-        { "id": "z15", "name": "Antminer Z15" },
-        { "id": "z15e", "name": "Antminer Z15e" },
-        { "id": "z15j", "name": "Antminer Z15j" }
-      ],
-      "releases": [
-        {
-          "channel": "rc",
-          "id": "z15-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "kind": "manual-nand",
-          "modelId": "z15",
-          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
-          "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "size": 24164581,
-          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "version": "2.0.0-rc.1"
-        },
-        {
-          "channel": "rc",
-          "id": "z15e-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "kind": "manual-nand",
-          "modelId": "z15e",
-          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
-          "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "size": 24164581,
-          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "version": "2.0.0-rc.1"
-        },
-        {
-          "channel": "rc",
-          "id": "z15j-rc-d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "kind": "manual-nand",
-          "modelId": "z15j",
-          "ociRef": "hub.unahash.com/una/firmwares/z15:2.0.0-rc.1",
-          "sha256": "d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "size": 24164581,
-          "url": "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:d1ed54b9ea7abfa09c876473f6ca245a478283a4d612d8954a4312ba2fa79df0",
-          "version": "2.0.0-rc.1"
+    const LIVE_ASIC_Z11_SAMPLE: &str = r#"{
+      "schemaVersion": 3,
+      "family": "z11",
+      "scope": "z11",
+      "models": ["z11", "z11e", "z11j"],
+      "ociRepo": "una/firmwares/z11",
+      "channels": {
+        "stable": {
+          "version": "2.1.0",
+          "release": 18,
+          "publishedAt": "2026-12-28T12:00:00Z",
+          "ociRef": "hub.unahash.com/una/firmwares/z11:2.1.0",
+          "manualNand": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z11/blobs/sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "size": 21100000
+          },
+          "rootfs": {
+            "url": "https://hub.unahash.com/v2/una/firmwares/z11/blobs/sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "size": 20500000
+          }
         }
-      ]
+      }
     }"#;
 
     const LIVE_UNAFLASH_SAMPLE: &str = r#"{
       "android": {
-        "ociRef": "hub.unahash.com/una/tools/una-flash:0.7.2",
+        "ociRef": "hub.unahash.com/una/tools/una-flash:0.8.0",
         "sha256": "17e334fb58b7fc2e1aacc1352d53cb7d95f615920d0d6345e521568aef215304",
         "size": 23483188,
         "url": "https://hub.unahash.com/v2/una/tools/una-flash/blobs/sha256:17e334fb58b7fc2e1aacc1352d53cb7d95f615920d0d6345e521568aef215304",
-        "version": "0.7.2"
+        "version": "0.8.0"
       },
       "windows-x64": {
-        "ociRef": "hub.unahash.com/una/tools/una-flash:0.7.1",
+        "ociRef": "hub.unahash.com/una/tools/una-flash:0.7.7",
         "sha256": "0b7d38c14526b5b61da67a1025c7abb66cc0f54e258aa217b071d942fb8a74fc",
         "size": 6150633,
         "url": "https://hub.unahash.com/v2/una/tools/una-flash/blobs/sha256:0b7d38c14526b5b61da67a1025c7abb66cc0f54e258aa217b071d942fb8a74fc",
-        "version": "0.7.1"
+        "version": "0.7.7"
       }
     }"#;
 
+    fn build_test_index_json(
+        env_flash: &[u8],
+        env_axe: &[u8],
+        env_z15: &[u8],
+        env_z11: &[u8],
+    ) -> String {
+        let sha_of = |b: &[u8]| hex::encode(Sha256::digest(b));
+        serde_json::json!({
+            "schemaVersion": 3,
+            "generatedAt": "2027-01-01T10:15:00Z",
+            "sections": {
+                "unaflash": {
+                    "kind": "tool",
+                    "layer": "unaflash.json",
+                    "path": "/catalog/unaflash.json",
+                    "sha256": sha_of(env_flash),
+                    "size": env_flash.len() as u64
+                },
+                "una-axe": {
+                    "kind": "axe",
+                    "layer": "una-axe.json",
+                    "path": "/catalog/una-axe.json",
+                    "sha256": sha_of(env_axe),
+                    "size": env_axe.len() as u64
+                },
+                "asic-z15": {
+                    "kind": "asic",
+                    "family": "z15",
+                    "models": ["z15", "z15e", "z15j"],
+                    "layer": "asic-z15.json",
+                    "path": "/catalog/asic-z15.json",
+                    "sha256": sha_of(env_z15),
+                    "size": env_z15.len() as u64,
+                    "channels": {
+                        "stable": "2.1.0",
+                        "rc": "2.2.0-rc.1"
+                    }
+                },
+                "asic-z11": {
+                    "kind": "asic",
+                    "family": "z11",
+                    "models": ["z11", "z11e", "z11j"],
+                    "layer": "asic-z11.json",
+                    "path": "/catalog/asic-z11.json",
+                    "sha256": sha_of(env_z11),
+                    "size": env_z11.len() as u64,
+                    "channels": {
+                        "stable": "2.1.0"
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
     #[test]
-    fn parse_live_catalog_and_unaflash_schemas() {
-        let catalog: CatalogV2 = serde_json::from_str(LIVE_CATALOG_SAMPLE).unwrap();
-        validate_catalog(&catalog, false).unwrap();
-        assert_eq!(catalog.schema_version, 2);
-        assert_eq!(catalog.models.len(), 2);
-        assert_eq!(catalog.core_versions.len(), 1);
-        assert_eq!(catalog.firmwares.len(), 1);
-        assert_eq!(catalog.modules.len(), 1);
-        assert!(catalog.firmwares[0].matches_model("z15e", &catalog.models));
-        assert!(!catalog.firmwares[0].matches_model("z15", &catalog.models));
+    fn parse_split_catalog_v3_index_family_and_unaflash_schemas() {
+        let z15: AsicFamilyCatalog = serde_json::from_str(LIVE_ASIC_Z15_SAMPLE).unwrap();
+        validate_asic_family_catalog(&z15, "z15", false).unwrap();
+        assert_eq!(z15.schema_version, 3);
+        assert_eq!(z15.family, "z15");
+        assert_eq!(z15.models, vec!["z15", "z15e", "z15j"]);
+        assert_eq!(z15.oci_repo, "una/firmwares/z15");
+
+        // `stable` MUST be ranked before `rc` even when `rc` has a higher semver.
+        let ordered = z15.ordered_releases();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "stable");
+        assert_eq!(ordered[0].1.version, "2.1.0");
+        assert_eq!(ordered[1].0, "rc");
+        assert_eq!(ordered[1].1.version, "2.2.0-rc.1");
         assert_eq!(
-            catalog.firmwares[0].oci_ref.as_deref(),
-            Some("hub.unahash.com/una/firmwares/z15:2.0.0")
+            ordered[0].1.oci_ref.as_deref(),
+            Some("hub.unahash.com/una/firmwares/z15:2.1.0")
         );
 
-        let filtered = catalog.filter_by_model("z15");
-        assert!(filtered.firmwares.is_empty());
-        assert!(filtered.modules.is_empty());
+        // Schema, family, digest, and URL validation failures must fail closed.
+        let mut bad_schema = z15.clone();
+        bad_schema.schema_version = 2;
+        assert!(validate_asic_family_catalog(&bad_schema, "z15", false).is_err());
+        assert!(validate_asic_family_catalog(&z15, "z11", false).is_err());
+
+        let mut bad_sha = z15.clone();
+        bad_sha
+            .channels
+            .get_mut("stable")
+            .unwrap()
+            .manual_nand
+            .sha256 = "DEAD".into();
+        assert!(validate_asic_family_catalog(&bad_sha, "z15", false).is_err());
+
+        let mut bad_url = z15.clone();
+        bad_url.channels.get_mut("stable").unwrap().manual_nand.url =
+            "https://unahash.com/firmwares/manual-nand/a.zip".into();
+        assert!(validate_asic_family_catalog(&bad_url, "z15", false).is_err());
+
+        let mut legacy_url = z15;
+        legacy_url
+            .channels
+            .get_mut("stable")
+            .unwrap()
+            .manual_nand
+            .url = "https://updates.unahash.com/firmwares/manual-nand/a.zip".into();
+        assert!(validate_asic_family_catalog(&legacy_url, "z15", false).is_err());
+
+        let idx_json = build_test_index_json(b"flash", b"axe", b"z15", b"z11");
+        let index: CatalogIndex = serde_json::from_str(&idx_json).unwrap();
+        validate_catalog_index(&index).unwrap();
+        assert_eq!(index.schema_version, 3);
+        assert_eq!(index.asic_sections().len(), 2);
+        assert_eq!(index.family_for_model("z15e"), Some("z15"));
+        assert_eq!(index.family_for_model("Z11J"), Some("z11"));
+        assert_eq!(index.family_for_model("s19"), None);
+        assert!(index.section_for_asic_family("z15").is_some());
+        assert!(index.section_for_asic_family("s19").is_none());
 
         let releases: FlashReleases = serde_json::from_str(LIVE_UNAFLASH_SAMPLE).unwrap();
         assert_eq!(releases.len(), 2);
-        assert_eq!(releases["android"].version, "0.7.2");
+        assert_eq!(releases["android"].version, "0.8.0");
         assert_eq!(
             releases["android"].oci_ref.as_deref(),
-            Some("hub.unahash.com/una/tools/una-flash:0.7.2")
+            Some("hub.unahash.com/una/tools/una-flash:0.8.0")
         );
-        assert_eq!(releases["windows-x64"].version, "0.7.1");
+        assert_eq!(releases["windows-x64"].version, "0.7.7");
 
         let info = check_self_update("0.7.0", "windows-x64", &releases);
         assert!(info.update_available);
-        let info_cur = check_self_update("0.7.2", "windows-x64", &releases);
+        let info_cur = check_self_update("0.8.0", "windows-x64", &releases);
         assert!(!info_cur.update_available);
     }
 
@@ -1877,7 +1971,7 @@ mod tests {
 
     #[test]
     fn mock_http_verified_download_cache_and_sha_rejection() {
-        let payload = b"UNA OS v2 verified firmware package payload".to_vec();
+        let payload = b"UNA OS verified firmware package payload".to_vec();
         let sha = hex::encode(Sha256::digest(&payload));
         let size = payload.len() as u64;
 
@@ -1972,79 +2066,97 @@ mod tests {
     }
 
     #[test]
-    fn mock_http_fetch_catalog_and_releases() {
+    fn mock_http_fetch_index_lazy_family_and_rejections() {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
         let verifying_key = signing_key.verifying_key();
-        let catalog_body = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
-        let releases_body = sign_test_envelope(LIVE_UNAFLASH_SAMPLE, &signing_key);
-        let unsigned_body = LIVE_CATALOG_SAMPLE.as_bytes().to_vec();
-        let mut tampered_body = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
-        let tampered_str = String::from_utf8(tampered_body)
+        let env_flash = sign_test_envelope(LIVE_UNAFLASH_SAMPLE, &signing_key);
+        let env_z15 = sign_test_envelope(LIVE_ASIC_Z15_SAMPLE, &signing_key);
+        let env_z11 = sign_test_envelope(LIVE_ASIC_Z11_SAMPLE, &signing_key);
+        let index_json = build_test_index_json(&env_flash, b"unused-axe", &env_z15, &env_z11);
+        let env_index = sign_test_envelope(&index_json, &signing_key);
+        let unsigned_index = index_json.as_bytes().to_vec();
+        let tampered_index = String::from_utf8(env_index.clone())
             .unwrap()
-            .replace("Antminer Z15e", "Antminer X999");
-        tampered_body = tampered_str.into_bytes();
+            .replace("2.1.0", "9.9.9")
+            .into_bytes();
+        // Validly signed by the same key, but different bytes than index.json SHA-256 -> must fail.
+        let different_z15 = sign_test_envelope(
+            &LIVE_ASIC_Z15_SAMPLE.replace("2.1.0", "2.1.9"),
+            &signing_key,
+        );
+        // Tampered Ed25519 signature over the exact bytes referenced in a modified index.
+        let bad_sig_z15 = String::from_utf8(env_z15.clone())
+            .unwrap()
+            .replace("2.1.0", "2.1.8")
+            .into_bytes();
+        let index_for_bad_sig =
+            build_test_index_json(&env_flash, b"unused-axe", &bad_sig_z15, &env_z11);
+        let env_index_bad_sig = sign_test_envelope(&index_for_bad_sig, &signing_key);
 
-        let (origin, _, handle) = spawn_mock_server(vec![
-            (CATALOG_PATH.into(), 200, catalog_body, None),
-            (UNAFLASH_PATH.into(), 200, releases_body, None),
-            (CATALOG_PATH.into(), 200, unsigned_body, None),
-            (CATALOG_PATH.into(), 200, tampered_body, None),
+        let (origin, hits, handle) = spawn_mock_server(vec![
+            (CATALOG_INDEX_PATH.into(), 200, env_index, None),
+            ("/catalog/asic-z15.json".into(), 200, env_z15, None),
+            (UNAFLASH_PATH.into(), 200, env_flash, None),
+            (CATALOG_INDEX_PATH.into(), 200, unsigned_index, None),
+            (CATALOG_INDEX_PATH.into(), 200, tampered_index, None),
+            ("/catalog/asic-z15.json".into(), 200, different_z15, None),
+            (CATALOG_INDEX_PATH.into(), 200, env_index_bad_sig, None),
+            ("/catalog/asic-z15.json".into(), 200, bad_sig_z15, None),
         ]);
 
-        let catalog = fetch_catalog_with_key(&origin, &verifying_key).unwrap();
-        assert_eq!(catalog.schema_version, 2);
-        assert_eq!(catalog.firmwares.len(), 1);
+        // 1. Startup fetches ONLY index.json.
+        let index = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap();
+        assert_eq!(index.schema_version, 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        let releases = fetch_flash_releases_with_key(&origin, &verifying_key).unwrap();
+        // 2. Lazy fetch loads ONLY asic-z15.json (never asic-z11.json or una-axe.json).
+        let z15 =
+            fetch_asic_family_catalog_with_key(&origin, &index, "z15", &verifying_key).unwrap();
+        assert_eq!(z15.family, "z15");
+        let ordered = z15.ordered_releases();
+        assert_eq!(ordered[0].0, "stable");
+        assert_eq!(ordered[1].0, "rc");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 3. unaflash.json verified against index.json.
+        let releases =
+            fetch_flash_releases_with_key(&origin, Some(&index), &verifying_key).unwrap();
         assert_eq!(releases.len(), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-        // Unsigned catalog must fail closed.
-        assert!(fetch_catalog_with_key(&origin, &verifying_key).is_err());
-        // Tampered signed catalog must fail closed.
-        assert!(fetch_catalog_with_key(&origin, &verifying_key).is_err());
+        // 4. Unsigned and tampered index.json fail closed.
+        assert!(fetch_catalog_index_with_key(&origin, &verifying_key).is_err());
+        assert!(fetch_catalog_index_with_key(&origin, &verifying_key).is_err());
+
+        // 5. Section SHA-256 mismatch against index.json fails closed even if validly signed.
+        let sha_err =
+            fetch_asic_family_catalog_with_key(&origin, &index, "z15", &verifying_key).unwrap_err();
+        assert!(
+            sha_err.to_string().contains("SHA-256 mismatch")
+                || sha_err.to_string().contains("size mismatch"),
+            "unexpected section hash error: {sha_err}"
+        );
+
+        // 6. Matching index SHA-256 but tampered Ed25519 signature fails closed.
+        let index_bad_sig = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap();
+        let sig_err =
+            fetch_asic_family_catalog_with_key(&origin, &index_bad_sig, "z15", &verifying_key)
+                .unwrap_err();
+        assert!(
+            sig_err.to_string().contains("Ed25519 signature"),
+            "unexpected section sig error: {sig_err}"
+        );
+
+        // 7. Unknown family fails immediately without network request.
+        assert!(
+            fetch_asic_family_catalog_with_key(&origin, &index, "s19", &verifying_key).is_err()
+        );
 
         handle.join().unwrap();
     }
 
     #[test]
-    fn parse_live_catalog_v1_and_filter_by_model() {
-        let catalog: CatalogV1 = serde_json::from_str(LIVE_CATALOG_V1_SAMPLE).unwrap();
-        validate_catalog_v1(&catalog, false).unwrap();
-        assert_eq!(catalog.schema_version, 1);
-        assert_eq!(catalog.models.len(), 3);
-        assert_eq!(catalog.releases.len(), 3);
-        for model in ["z15", "z15e", "z15j"] {
-            let filtered = catalog.filter_by_model(model);
-            assert_eq!(filtered.releases.len(), 1);
-            assert_eq!(filtered.releases[0].model_id, model);
-            assert_eq!(filtered.releases[0].kind, "manual-nand");
-            assert_eq!(
-                filtered.releases[0].oci_ref.as_deref(),
-                Some("hub.unahash.com/una/firmwares/z15:2.0.0-rc.1")
-            );
-        }
-        assert!(catalog.filter_by_model("s19").releases.is_empty());
-
-        let mut bad_schema = catalog.clone();
-        bad_schema.schema_version = 2;
-        assert!(validate_catalog_v1(&bad_schema, false).is_err());
-
-        let mut bad_sha = catalog.clone();
-        bad_sha.releases[0].sha256 = "DEAD".into();
-        assert!(validate_catalog_v1(&bad_sha, false).is_err());
-
-        let mut bad_url = catalog.clone();
-        bad_url.releases[0].url = "https://unahash.com/firmwares/manual-nand/a.zip".into();
-        assert!(validate_catalog_v1(&bad_url, false).is_err());
-
-        let mut legacy_url = catalog;
-        legacy_url.releases[0].url =
-            "https://updates.unahash.com/firmwares/manual-nand/a.zip".into();
-        assert!(validate_catalog_v1(&legacy_url, false).is_err());
-    }
-
-    #[test]
-    fn mock_http_fetch_manual_nand_catalog_and_download() {
+    fn mock_http_fetch_asic_family_and_download_manual_nand_zip() {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
         let verifying_key = signing_key.verifying_key();
         // Build a valid signed manual-nand ZIP fixture and serve it as an OCI blob without .zip extension.
@@ -2088,7 +2200,7 @@ mod tests {
             }
             let manifest = serde_json::json!({
                 "schemaVersion": 1,
-                "version": "2.0.0-rc.1",
+                "version": "2.1.0",
                 "model": "z15-family",
                 "files": files,
             });
@@ -2109,33 +2221,30 @@ mod tests {
         let size = payload.len() as u64;
         let oci_blob_path = format!("/v2/una/firmwares/z15/blobs/sha256:{sha}");
 
+        let env_z15 = sign_test_envelope(LIVE_ASIC_Z15_SAMPLE, &signing_key);
+        let env_index = sign_test_envelope(
+            &build_test_index_json(b"f", b"a", &env_z15, b"z11"),
+            &signing_key,
+        );
+
         let (origin, _, handle) = spawn_mock_server(vec![
-            (
-                CATALOG_V1_PATH.into(),
-                200,
-                sign_test_envelope(LIVE_CATALOG_V1_SAMPLE, &signing_key),
-                None,
-            ),
+            (CATALOG_INDEX_PATH.into(), 200, env_index, None),
+            ("/catalog/asic-z15.json".into(), 200, env_z15, None),
             (oci_blob_path.clone(), 200, payload.clone(), None),
         ]);
 
-        let catalog = fetch_manual_nand_catalog_with_key(&origin, &verifying_key).unwrap();
-        assert_eq!(catalog.schema_version, 1);
-        assert_eq!(catalog.releases.len(), 3);
+        let index = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap();
+        let family =
+            fetch_asic_family_catalog_with_key(&origin, &index, "z15", &verifying_key).unwrap();
+        assert_eq!(family.ordered_releases()[0].0, "stable");
 
-        let release = ManualNandRelease {
-            id: format!("z15e-rc-{sha}"),
-            model_id: "z15e".into(),
-            version: "2.0.0-rc.1".into(),
-            channel: "rc".into(),
-            kind: "manual-nand".into(),
+        let artifact = ArtifactRef {
             url: format!("{origin}{oci_blob_path}"),
             sha256: sha.clone(),
             size,
-            oci_ref: Some("hub.unahash.com/una/firmwares/z15:2.0.0-rc.1".into()),
         };
         let cache = tempfile::tempdir().unwrap();
-        let outcome = download_manual_nand_release(&release, cache.path(), |_, _| {}).unwrap();
+        let outcome = download_artifact_ref(&artifact, cache.path(), |_, _| {}).unwrap();
         assert!(!outcome.cached);
         assert_eq!(outcome.sha256, sha);
         assert_eq!(
@@ -2261,7 +2370,7 @@ mod tests {
             (bin_path.clone(), 200, app_payload.clone(), None),
         ]);
 
-        let cat = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
+        let cat = fetch_esp32_catalog_with_key(&origin, None, &verifying_key).unwrap();
         assert_eq!(cat.schema_version, 1);
         assert_eq!(cat.models.len(), 2);
         assert_eq!(cat.releases.len(), 1);
@@ -2273,10 +2382,10 @@ mod tests {
         assert!(reserialized.get("ociRef").is_none());
 
         // Unsigned, bad chip, bad kind, bad URL all fail closed
-        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
-        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
-        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
-        assert!(fetch_esp32_catalog_with_key(&origin, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, None, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, None, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, None, &verifying_key).is_err());
+        assert!(fetch_esp32_catalog_with_key(&origin, None, &verifying_key).is_err());
 
         // Verified .bin download + cache hit
         let artifact = Esp32Artifact {
@@ -2358,7 +2467,7 @@ mod tests {
             (blob_path.clone(), 200, app_payload.clone(), None),
         ]);
 
-        let cat = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
+        let cat = fetch_esp32_catalog_with_key(&origin, None, &verifying_key).unwrap();
         assert_eq!(cat.releases.len(), 1);
         assert_eq!(cat.releases[0].oci_ref.as_deref(), Some(oci_ref));
         assert!(cat.releases[0]
@@ -2480,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_http_oci_index_fetches_all_four_signed_catalogs_with_manifest_cache() {
+    fn mock_http_oci_split_catalog_v3_lazy_family_loading_with_manifest_cache() {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
         let verifying_key = signing_key.verifying_key();
         let sha = "a".repeat(64);
@@ -2509,19 +2618,121 @@ mod tests {
         })
         .to_string();
 
-        let env_v1 = sign_test_envelope(LIVE_CATALOG_V1_SAMPLE, &signing_key);
-        let env_v2 = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
+        let env_z15 = sign_test_envelope(LIVE_ASIC_Z15_SAMPLE, &signing_key);
+        let env_z11 = sign_test_envelope(LIVE_ASIC_Z11_SAMPLE, &signing_key);
         let env_axe = sign_test_envelope(&axe_sample, &signing_key);
         let env_flash = sign_test_envelope(LIVE_UNAFLASH_SAMPLE, &signing_key);
+        let index_json = build_test_index_json(&env_flash, &env_axe, &env_z15, &env_z11);
+        let env_index = sign_test_envelope(&index_json, &signing_key);
 
-        let dig_v1 = format!("sha256:{}", hex::encode(Sha256::digest(&env_v1)));
-        let dig_v2 = format!("sha256:{}", hex::encode(Sha256::digest(&env_v2)));
+        let dig_index = format!("sha256:{}", hex::encode(Sha256::digest(&env_index)));
+        let dig_z15 = format!("sha256:{}", hex::encode(Sha256::digest(&env_z15)));
+        let dig_z11 = format!("sha256:{}", hex::encode(Sha256::digest(&env_z11)));
         let dig_axe = format!("sha256:{}", hex::encode(Sha256::digest(&env_axe)));
         let dig_flash = format!("sha256:{}", hex::encode(Sha256::digest(&env_flash)));
 
         let manifest_bytes = build_oci_manifest_bytes(&[
-            ("catalog-v1.json", &dig_v1, env_v1.len() as u64),
-            ("catalog-v2.json", &dig_v2, env_v2.len() as u64),
+            ("index.json", &dig_index, env_index.len() as u64),
+            ("asic-z15.json", &dig_z15, env_z15.len() as u64),
+            ("asic-z11.json", &dig_z11, env_z11.len() as u64),
+            ("una-axe.json", &dig_axe, env_axe.len() as u64),
+            ("unaflash.json", &dig_flash, env_flash.len() as u64),
+        ]);
+
+        let manifest_path =
+            format!("/v2/{OCI_CATALOG_INDEX_REPO}/manifests/{OCI_CATALOG_INDEX_TAG}");
+        // Server ONLY expects manifest + index.json + asic-z15.json.
+        // Neither asic-z11.json nor una-axe.json nor unaflash.json may be touched!
+        let (base, hits, handle) = spawn_mock_server_with_accept(vec![
+            (
+                manifest_path,
+                200,
+                manifest_bytes,
+                None,
+                Some(OCI_MANIFEST_MEDIA_TYPE.into()),
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_index}"),
+                200,
+                env_index,
+                None,
+                None,
+            ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_z15}"),
+                200,
+                env_z15,
+                None,
+                None,
+            ),
+        ]);
+        let origin = format!("{base}/oci");
+
+        // Startup: index.json only (1 manifest GET + 1 blob GET = 2 requests).
+        let index = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap();
+        assert_eq!(index.schema_version, 3);
+        assert_eq!(index.asic_sections().len(), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Lazy family fetch: ONLY asic-z15.json (reuses cached manifest -> 3 total requests).
+        let z15 =
+            fetch_asic_family_catalog_with_key(&origin, &index, "z15", &verifying_key).unwrap();
+        assert_eq!(z15.family, "z15");
+        let ordered = z15.ordered_releases();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, "stable");
+        assert_eq!(ordered[0].1.version, "2.1.0");
+        assert_eq!(ordered[1].0, "rc");
+        assert_eq!(ordered[1].1.version, "2.2.0-rc.1");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        invalidate_oci_manifest_cache(&format!("{base}/"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mock_http_oci_split_catalog_v3_verifies_unaflash_and_una_axe_against_index() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[78u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let sha = "a".repeat(64);
+        let axe_sample = serde_json::json!({
+            "schemaVersion": 1,
+            "models": [{ "id": "nerdqaxe-pp", "name": "NerdQAxe++" }],
+            "releases": [{
+                "id": "una-axe-1.0.0",
+                "version": "1.0.0",
+                "channel": "stable",
+                "kind": "esp32-s3",
+                "chip": "esp32s3",
+                "boards": ["nerdqaxe-pp"],
+                "ociRef": "hub.unahash.com/una/firmwares/una-axe:1.0.0",
+                "app": {
+                    "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{sha}"),
+                    "sha256": sha,
+                    "size": 1024
+                },
+                "merged": {
+                    "url": format!("https://hub.unahash.com/v2/una/firmwares/una-axe/blobs/sha256:{sha}"),
+                    "sha256": sha,
+                    "size": 2048
+                }
+            }]
+        })
+        .to_string();
+
+        let env_z15 = sign_test_envelope(LIVE_ASIC_Z15_SAMPLE, &signing_key);
+        let env_z11 = sign_test_envelope(LIVE_ASIC_Z11_SAMPLE, &signing_key);
+        let env_axe = sign_test_envelope(&axe_sample, &signing_key);
+        let env_flash = sign_test_envelope(LIVE_UNAFLASH_SAMPLE, &signing_key);
+        let index_json = build_test_index_json(&env_flash, &env_axe, &env_z15, &env_z11);
+        let env_index = sign_test_envelope(&index_json, &signing_key);
+
+        let dig_index = format!("sha256:{}", hex::encode(Sha256::digest(&env_index)));
+        let dig_axe = format!("sha256:{}", hex::encode(Sha256::digest(&env_axe)));
+        let dig_flash = format!("sha256:{}", hex::encode(Sha256::digest(&env_flash)));
+
+        let manifest_bytes = build_oci_manifest_bytes(&[
+            ("index.json", &dig_index, env_index.len() as u64),
             ("una-axe.json", &dig_axe, env_axe.len() as u64),
             ("unaflash.json", &dig_flash, env_flash.len() as u64),
         ]);
@@ -2537,23 +2748,9 @@ mod tests {
                 Some(OCI_MANIFEST_MEDIA_TYPE.into()),
             ),
             (
-                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_v1}"),
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_index}"),
                 200,
-                env_v1,
-                None,
-                None,
-            ),
-            (
-                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_v2}"),
-                200,
-                env_v2,
-                None,
-                None,
-            ),
-            (
-                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_axe}"),
-                200,
-                env_axe,
+                env_index,
                 None,
                 None,
             ),
@@ -2564,20 +2761,24 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                format!("/v2/{OCI_CATALOG_INDEX_REPO}/blobs/{dig_axe}"),
+                200,
+                env_axe,
+                None,
+                None,
+            ),
         ]);
         let origin = format!("{base}/oci");
 
-        let v1 = fetch_manual_nand_catalog_with_key(&origin, &verifying_key).unwrap();
-        let v2 = fetch_catalog_with_key(&origin, &verifying_key).unwrap();
-        let axe = fetch_esp32_catalog_with_key(&origin, &verifying_key).unwrap();
-        let flash = fetch_flash_releases_with_key(&origin, &verifying_key).unwrap();
-
-        assert_eq!(v1.releases.len(), 3);
-        assert_eq!(v2.firmwares.len(), 1);
-        assert_eq!(axe.releases.len(), 1);
+        let index = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap();
+        let flash = fetch_flash_releases_with_key(&origin, Some(&index), &verifying_key).unwrap();
+        let axe = fetch_esp32_catalog_with_key(&origin, Some(&index), &verifying_key).unwrap();
         assert_eq!(flash.len(), 2);
-        // 1 cached manifest GET + 4 blob GETs = 5 total HTTP requests.
-        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        assert_eq!(axe.releases.len(), 1);
+        // 1 cached manifest GET + 3 blob GETs = 4 total HTTP requests.
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+
         invalidate_oci_manifest_cache(&format!("{base}/"));
         handle.join().unwrap();
     }
@@ -2587,27 +2788,28 @@ mod tests {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]);
         let verifying_key = signing_key.verifying_key();
 
-        let good_env = sign_test_envelope(LIVE_CATALOG_SAMPLE, &signing_key);
+        let env_z15 = sign_test_envelope(LIVE_ASIC_Z15_SAMPLE, &signing_key);
+        let good_index_json = build_test_index_json(b"flash", b"axe", &env_z15, b"z11");
+        let good_env = sign_test_envelope(&good_index_json, &signing_key);
         let good_dig = format!("sha256:{}", hex::encode(Sha256::digest(&good_env)));
         let good_len = good_env.len() as u64;
 
         let tampered_env = String::from_utf8(good_env.clone())
             .unwrap()
-            .replace("Antminer Z15e", "Antminer X999")
+            .replace("2.1.0", "9.9.9")
             .into_bytes();
         let tampered_dig = format!("sha256:{}", hex::encode(Sha256::digest(&tampered_env)));
         let tampered_len = tampered_env.len() as u64;
 
         let manifest_path =
             format!("/v2/{OCI_CATALOG_INDEX_REPO}/manifests/{OCI_CATALOG_INDEX_TAG}");
-        let m_tampered_blob = build_oci_manifest_bytes(&[("catalog-v2.json", &good_dig, good_len)]);
+        let m_tampered_blob = build_oci_manifest_bytes(&[("index.json", &good_dig, good_len)]);
         let m_missing = build_oci_manifest_bytes(&[("other.json", &good_dig, good_len)]);
         let m_duplicate = build_oci_manifest_bytes(&[
-            ("catalog-v2.json", &good_dig, good_len),
-            ("catalog-v2.json", &good_dig, good_len),
+            ("index.json", &good_dig, good_len),
+            ("index.json", &good_dig, good_len),
         ]);
-        let m_bad_sig =
-            build_oci_manifest_bytes(&[("catalog-v2.json", &tampered_dig, tampered_len)]);
+        let m_bad_sig = build_oci_manifest_bytes(&[("index.json", &tampered_dig, tampered_len)]);
 
         let (base, _, handle) = spawn_mock_server_with_accept(vec![
             // 1. Blob bytes do not match manifest digest (same length) -> error + cache invalidated.
@@ -2659,26 +2861,26 @@ mod tests {
         ]);
         let origin = format!("{base}/oci");
 
-        let err_digest = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        let err_digest = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap_err();
         assert!(
             err_digest.to_string().contains("SHA-256 mismatch")
                 || err_digest.to_string().contains("size mismatch"),
             "unexpected digest error: {err_digest}"
         );
 
-        let err_missing = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        let err_missing = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap_err();
         assert!(
             err_missing.to_string().contains("found 0"),
             "unexpected missing layer error: {err_missing}"
         );
 
-        let err_dup = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        let err_dup = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap_err();
         assert!(
             err_dup.to_string().contains("found 2"),
             "unexpected duplicate layer error: {err_dup}"
         );
 
-        let err_sig = fetch_catalog_with_key(&origin, &verifying_key).unwrap_err();
+        let err_sig = fetch_catalog_index_with_key(&origin, &verifying_key).unwrap_err();
         assert!(
             err_sig.to_string().contains("Ed25519 signature"),
             "unexpected signature error: {err_sig}"

@@ -3,10 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::path::Path;
-use una_flash_core::catalog::{
-    channel_rank, parse_semver, CatalogModel, Esp32Release, ManualNandRelease,
-};
+use una_flash_core::catalog::{channel_rank, parse_semver, CatalogIndex, Esp32Model, Esp32Release};
 use una_flash_core::esp32::{
     verify_esp32s3_image, AxeDeviceInfo, Esp32ImageKind, VerifiedEsp32Image, DEFAULT_AXE_HOST,
     DEFAULT_SERIAL_BAUD,
@@ -217,7 +216,83 @@ impl AxeState {
     }
 }
 
-pub fn is_axe_model(model_id: &str, models: &[CatalogModel]) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiModel {
+    pub id: String,
+    pub name: String,
+    pub family_id: String,
+    pub channels: BTreeMap<String, String>,
+}
+
+pub fn format_asic_model_name(model_id: &str) -> String {
+    match model_id.to_ascii_lowercase().as_str() {
+        "z15e" => "Antminer Z15e".into(),
+        "z15" => "Antminer Z15".into(),
+        "z15j" => "Antminer Z15j".into(),
+        "z15-pro" => "Antminer Z15 Pro".into(),
+        "z15k" => "Antminer Z15k".into(),
+        "z11" => "Antminer Z11".into(),
+        "z11e" => "Antminer Z11e".into(),
+        "z11j" => "Antminer Z11j".into(),
+        other => {
+            let formatted = other
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut s = first.to_uppercase().to_string();
+                            s.push_str(chars.as_str());
+                            s
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("Antminer {formatted}")
+        }
+    }
+}
+
+pub fn infer_asic_family(model_id: &str) -> Option<String> {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if lower.starts_with("z15") {
+        Some("z15".into())
+    } else if lower.starts_with("z11") {
+        Some("z11".into())
+    } else {
+        None
+    }
+}
+
+pub fn detect_asic_family(detected: &str, index: &CatalogIndex) -> Option<String> {
+    let trimmed = detected.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(family) = index.family_for_model(trimmed) {
+        return Some(family.to_ascii_lowercase());
+    }
+    let tokens: Vec<String> = trimmed
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for tok in &tokens {
+        if let Some(family) = index.family_for_model(tok) {
+            return Some(family.to_ascii_lowercase());
+        }
+        if index.section_for_asic_family(tok).is_some() {
+            return Some(tok.clone());
+        }
+    }
+    None
+}
+
+pub fn is_axe_model(model_id: &str, models: &[UiModel]) -> bool {
     if models.iter().any(|m| {
         m.id.eq_ignore_ascii_case(model_id)
             && (m.family_id.eq_ignore_ascii_case("bitaxe")
@@ -242,65 +317,81 @@ pub fn is_axe_model(model_id: &str, models: &[CatalogModel]) -> bool {
         .any(|prefix| id.starts_with(prefix))
 }
 
-pub fn merge_unified_models(
-    v1_models: &[CatalogModel],
-    v2_models: &[CatalogModel],
-) -> Vec<CatalogModel> {
-    let mut merged: Vec<CatalogModel> = Vec::new();
-    let mut push_unique = |m: CatalogModel| {
+pub fn models_from_index(index: Option<&CatalogIndex>, axe_models: &[Esp32Model]) -> Vec<UiModel> {
+    let mut merged: Vec<UiModel> = Vec::new();
+    let mut push_unique = |m: UiModel| {
         if !merged.iter().any(|x| x.id.eq_ignore_ascii_case(&m.id)) {
             merged.push(m);
         }
     };
 
-    if v1_models.is_empty() && v2_models.is_empty() {
-        for (id, name) in [
-            ("z15e", "Antminer Z15e"),
-            ("z15", "Antminer Z15"),
-            ("z15j", "Antminer Z15j"),
+    let mut added_asic = false;
+    if let Some(idx) = index {
+        for (key, section) in idx.asic_sections() {
+            let family = section
+                .family
+                .as_deref()
+                .or_else(|| key.strip_prefix("asic-"))
+                .unwrap_or(key);
+            for model_id in &section.models {
+                added_asic = true;
+                push_unique(UiModel {
+                    id: model_id.clone(),
+                    name: format_asic_model_name(model_id),
+                    family_id: family.to_ascii_lowercase(),
+                    channels: section.channels.clone(),
+                });
+            }
+        }
+    }
+
+    if !added_asic {
+        for (id, family) in [
+            ("z15e", "z15"),
+            ("z15", "z15"),
+            ("z15j", "z15"),
+            ("z11", "z11"),
+            ("z11e", "z11"),
+            ("z11j", "z11"),
         ] {
-            push_unique(CatalogModel {
+            push_unique(UiModel {
                 id: id.into(),
-                name: name.into(),
-                family_id: "z15".into(),
+                name: format_asic_model_name(id),
+                family_id: family.into(),
+                channels: BTreeMap::new(),
             });
         }
-    } else {
-        for m in v1_models {
-            push_unique(CatalogModel {
-                id: m.id.clone(),
-                name: m.name.clone(),
-                family_id: if m.family_id.is_empty() {
-                    "z15".into()
-                } else {
-                    m.family_id.clone()
-                },
-            });
-        }
-        for m in v2_models {
-            push_unique(m.clone());
-        }
+    }
+
+    for m in axe_models {
+        push_unique(UiModel {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            family_id: "una-axe".into(),
+            channels: BTreeMap::new(),
+        });
     }
 
     for (id, name) in [
         ("nerdqaxe-pp", "NerdQAxe++ (BM1370)"),
         ("bitaxe-gamma", "Bitaxe Gamma (BM1370)"),
     ] {
-        push_unique(CatalogModel {
+        push_unique(UiModel {
             id: id.into(),
             name: name.into(),
-            family_id: "bitaxe".into(),
+            family_id: "una-axe".into(),
+            channels: BTreeMap::new(),
         });
     }
 
     let snapshot = merged.clone();
     merged.sort_by(|a, b| {
-        let rank = |m: &CatalogModel| {
+        let rank = |m: &UiModel| {
             if is_axe_model(&m.id, &snapshot) {
                 match m.id.to_ascii_lowercase().as_str() {
-                    "nerdqaxe-pp" => 10,
-                    "bitaxe-gamma" => 11,
-                    _ => 12,
+                    "nerdqaxe-pp" => 100,
+                    "bitaxe-gamma" => 101,
+                    _ => 102,
                 }
             } else {
                 match m.id.to_ascii_lowercase().as_str() {
@@ -308,12 +399,16 @@ pub fn merge_unified_models(
                     "z15" => 1,
                     "z15j" => 2,
                     "z15-pro" | "z15k" => 3,
-                    _ => 4,
+                    "z11" => 10,
+                    "z11e" => 11,
+                    "z11j" => 12,
+                    _ => 50,
                 }
             }
         };
         rank(a)
             .cmp(&rank(b))
+            .then_with(|| a.family_id.cmp(&b.family_id))
             .then_with(|| {
                 a.name
                     .to_ascii_lowercase()
@@ -558,13 +653,6 @@ pub fn compare_versions_desc(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Order manual-NAND releases newest-first, breaking version ties by channel rank and id.
-pub fn compare_releases_desc(a: &ManualNandRelease, b: &ManualNandRelease) -> Ordering {
-    compare_versions_desc(&a.version, &b.version)
-        .then_with(|| channel_rank(&a.channel).cmp(&channel_rank(&b.channel)))
-        .then_with(|| b.id.cmp(&a.id))
-}
-
 /// Layout breakpoint: use the single-screen 2-column desktop workspace at >= 740px width.
 pub fn is_two_column_layout(width: f32) -> bool {
     width >= 740.0
@@ -684,31 +772,69 @@ mod tests {
     }
 
     #[test]
-    fn manual_nand_releases_sort_newest_first() {
-        let mk = |id: &str, version: &str, channel: &str| ManualNandRelease {
-            id: id.into(),
-            model_id: "z15e".into(),
-            version: version.into(),
-            channel: channel.into(),
-            kind: "manual-nand".into(),
-            url: format!(
-                "https://hub.unahash.com/v2/una/firmwares/z15/blobs/sha256:{}",
-                "a".repeat(64)
-            ),
-            sha256: "a".repeat(64),
-            size: 100,
-            oci_ref: None,
-        };
-        let mut list = [
-            mk("old", "2.0.0-rc.1", "rc"),
-            mk("rc10", "2.0.0-rc.10", "rc"),
-            mk("rc2", "2.0.0-rc.2", "rc"),
-            mk("stable", "2.0.0", "stable"),
-            mk("v1", "1.9.9", "stable"),
-        ];
-        list.sort_by(compare_releases_desc);
-        let ids: Vec<_> = list.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["stable", "rc10", "rc2", "old", "v1"]);
+    fn split_catalog_index_models_and_family_detection() {
+        let index: CatalogIndex = serde_json::from_value(json!({
+            "schemaVersion": 3,
+            "generatedAt": "2027-01-01T10:15:00Z",
+            "sections": {
+                "asic-z15": {
+                    "kind": "asic",
+                    "family": "z15",
+                    "models": ["z15", "z15e", "z15j"],
+                    "layer": "asic-z15.json",
+                    "path": "/catalog/asic-z15.json",
+                    "sha256": "a".repeat(64),
+                    "size": 2100,
+                    "channels": { "stable": "2.1.0", "rc": "2.2.0-rc.1" }
+                },
+                "asic-z11": {
+                    "kind": "asic",
+                    "family": "z11",
+                    "models": ["z11", "z11e", "z11j"],
+                    "layer": "asic-z11.json",
+                    "path": "/catalog/asic-z11.json",
+                    "sha256": "b".repeat(64),
+                    "size": 1900,
+                    "channels": { "stable": "2.1.0" }
+                }
+            }
+        }))
+        .unwrap();
+
+        let models = models_from_index(Some(&index), &[]);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "z15e",
+                "z15",
+                "z15j",
+                "z11",
+                "z11e",
+                "z11j",
+                "nerdqaxe-pp",
+                "bitaxe-gamma"
+            ]
+        );
+        assert_eq!(
+            models[0].channels.get("stable").map(String::as_str),
+            Some("2.1.0")
+        );
+        assert_eq!(
+            models[0].channels.get("rc").map(String::as_str),
+            Some("2.2.0-rc.1")
+        );
+
+        assert_eq!(detect_asic_family("z15e", &index).as_deref(), Some("z15"));
+        assert_eq!(
+            detect_asic_family("Antminer Z15 family", &index).as_deref(),
+            Some("z15")
+        );
+        assert_eq!(
+            detect_asic_family("Antminer Z11j", &index).as_deref(),
+            Some("z11")
+        );
+        assert_eq!(detect_asic_family("unknown-device", &index), None);
     }
 
     #[test]
@@ -966,20 +1092,23 @@ mod tests {
     #[test]
     fn unified_model_detection_sorting_and_channel_filter() {
         let models = vec![
-            CatalogModel {
+            UiModel {
                 id: "gamma-hex-70x".into(),
                 name: "Gamma Hex 70x".into(),
                 family_id: "bitaxe".into(),
+                channels: BTreeMap::new(),
             },
-            CatalogModel {
+            UiModel {
                 id: "custom-board".into(),
                 name: "Custom Axe".into(),
                 family_id: "una-axe".into(),
+                channels: BTreeMap::new(),
             },
-            CatalogModel {
+            UiModel {
                 id: "z15e".into(),
                 name: "Antminer Z15e".into(),
                 family_id: "z15".into(),
+                channels: BTreeMap::new(),
             },
         ];
 
@@ -995,28 +1124,22 @@ mod tests {
         assert!(!is_axe_model("z15e", &models));
         assert!(!is_axe_model("z15", &models));
         assert!(!is_axe_model("z15j", &[]));
+        assert!(!is_axe_model("z11", &[]));
 
-        let merged = merge_unified_models(
-            &[CatalogModel {
-                id: "z15j".into(),
-                name: "Antminer Z15j".into(),
-                family_id: "z15".into(),
-            }],
-            &models,
-        );
-        let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids[0], "z15e");
-        assert_eq!(ids[1], "z15j");
-        assert_eq!(ids[2], "nerdqaxe-pp");
-        assert_eq!(ids[3], "bitaxe-gamma");
-        assert!(ids.contains(&"gamma-hex-70x"));
-        assert!(ids.contains(&"custom-board"));
-
-        let offline = merge_unified_models(&[], &[]);
+        let offline = models_from_index(None, &[]);
         let offline_ids: Vec<&str> = offline.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             offline_ids,
-            vec!["z15e", "z15", "z15j", "nerdqaxe-pp", "bitaxe-gamma"]
+            vec![
+                "z15e",
+                "z15",
+                "z15j",
+                "z11",
+                "z11e",
+                "z11j",
+                "nerdqaxe-pp",
+                "bitaxe-gamma"
+            ]
         );
 
         assert!(ChannelFilter::All.matches("stable"));

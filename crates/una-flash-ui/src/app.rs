@@ -8,19 +8,18 @@ use crate::model::AxeFileSlot;
 #[cfg(not(target_os = "android"))]
 use crate::model::FileSlot;
 use crate::model::{
-    is_valid_sha256, AxeState, ChannelFilter, Checked, Document, Form, Operation, SourceMode,
-    TargetFamily,
+    infer_asic_family, is_valid_sha256, models_from_index, AxeState, ChannelFilter, Checked,
+    Document, Form, Operation, SourceMode, TargetFamily, UiModel,
 };
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(not(target_os = "android"))]
 use una_flash_core::catalog;
 use una_flash_core::catalog::{
-    CatalogModel, CatalogV1, CatalogV2, DownloadOutcome, Esp32Catalog, FlashReleases,
-    SelfUpdateInfo,
+    AsicFamilyCatalog, CatalogIndex, DownloadOutcome, Esp32Catalog, FlashReleases, SelfUpdateInfo,
 };
 use una_flash_core::esp32::{AxeDeviceInfo, AxeOtaReport, AxeUsbReport, SerialPortInfo};
 use una_flash_core::ssh::{
@@ -47,8 +46,15 @@ pub(crate) struct AxeDownloadedBundle {
 }
 
 pub(crate) enum AxeCatalogState {
+    Idle,
     Loading,
     Ready(Esp32Catalog),
+    Offline(String),
+}
+
+pub(crate) enum FamilyCatalogState {
+    Loading,
+    Ready(AsicFamilyCatalog),
     Offline(String),
 }
 
@@ -56,7 +62,15 @@ pub(crate) enum Event {
     Progress(String),
     Done(Operation, Result<Value>),
     RebootDone(Result<Value>),
-    CatalogLoaded(Result<(CatalogV1, CatalogV2, FlashReleases)>),
+    CatalogIndexLoaded {
+        generation: u64,
+        result: Result<(CatalogIndex, Option<FlashReleases>)>,
+    },
+    AsicFamilyLoaded {
+        generation: u64,
+        family: String,
+        result: Result<AsicFamilyCatalog>,
+    },
     DownloadProgress {
         id: String,
         downloaded: u64,
@@ -78,7 +92,10 @@ pub(crate) enum Event {
         total: u64,
     },
     SelfUpdateDone(Result<DownloadOutcome>),
-    AxeCatalogLoaded(Result<Esp32Catalog>),
+    AxeCatalogLoaded {
+        generation: u64,
+        result: Result<Esp32Catalog>,
+    },
     #[cfg(not(target_os = "android"))]
     AxePortsLoaded(Result<Vec<SerialPortInfo>>),
     AxeProbeDone(Result<AxeDeviceInfo>),
@@ -105,7 +122,7 @@ pub(crate) enum Event {
 
 pub(crate) enum CatalogState {
     Loading,
-    Ready { v1: CatalogV1, v2: CatalogV2 },
+    Ready(CatalogIndex),
     Offline(String),
 }
 
@@ -145,6 +162,8 @@ pub(crate) struct Flasher {
     pub(crate) channel_filter: ChannelFilter,
     pub(crate) selected_model: String,
     pub(crate) catalog_state: CatalogState,
+    pub(crate) asic_families: BTreeMap<String, FamilyCatalogState>,
+    pub(crate) catalog_generation: u64,
     pub(crate) self_update: Option<SelfUpdateInfo>,
     pub(crate) active_download: Option<ActiveDownload>,
     pub(crate) verified_catalog_id: Option<String>,
@@ -162,7 +181,7 @@ pub(crate) struct Flasher {
     pub(crate) show_log_drawer: bool,
     pub(crate) show_update_modal: bool,
     pub(crate) show_older_versions: bool,
-    pub(crate) show_v2_components: bool,
+    pub(crate) show_ota_components: bool,
     pub(crate) show_ssh_advanced: bool,
     pub(crate) generated_ssh_key: Option<GeneratedSshKey>,
     pub(crate) copied_pubkey_at: Option<f64>,
@@ -195,7 +214,7 @@ impl Flasher {
             #[cfg(target_os = "android")]
             form: mobile.load(),
             axe: AxeState::default(),
-            axe_catalog_state: AxeCatalogState::Loading,
+            axe_catalog_state: AxeCatalogState::Idle,
             #[cfg(not(target_os = "android"))]
             axe_ports: Vec::new(),
             axe_download: None,
@@ -220,6 +239,8 @@ impl Flasher {
             channel_filter: ChannelFilter::All,
             selected_model: "z15e".into(),
             catalog_state: CatalogState::Loading,
+            asic_families: BTreeMap::new(),
+            catalog_generation: 0,
             self_update: None,
             active_download: None,
             verified_catalog_id: None,
@@ -236,8 +257,8 @@ impl Flasher {
             show_password: false,
             show_log_drawer: false,
             show_update_modal: false,
-            show_older_versions: false,
-            show_v2_components: false,
+            show_older_versions: true,
+            show_ota_components: false,
             show_ssh_advanced: false,
             generated_ssh_key: None,
             copied_pubkey_at: None,
@@ -327,24 +348,30 @@ impl Flasher {
         }
     }
 
-    pub(crate) fn all_models(&self) -> Vec<CatalogModel> {
-        match &self.catalog_state {
-            CatalogState::Ready { v1, v2 } => {
-                let v1_models: Vec<CatalogModel> = v1
-                    .models
-                    .iter()
-                    .map(|m| CatalogModel {
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        family_id: "z15".into(),
-                    })
-                    .collect();
-                crate::model::merge_unified_models(&v1_models, &v2.models)
-            }
-            CatalogState::Loading | CatalogState::Offline(_) => {
-                crate::model::merge_unified_models(&[], &[])
+    pub(crate) fn all_models(&self) -> Vec<UiModel> {
+        let index = match &self.catalog_state {
+            CatalogState::Ready(idx) => Some(idx),
+            CatalogState::Loading | CatalogState::Offline(_) => None,
+        };
+        let axe_models = match &self.axe_catalog_state {
+            AxeCatalogState::Ready(cat) => cat.models.as_slice(),
+            AxeCatalogState::Idle | AxeCatalogState::Loading | AxeCatalogState::Offline(_) => &[],
+        };
+        models_from_index(index, axe_models)
+    }
+
+    pub(crate) fn active_asic_family(&self) -> Option<String> {
+        if let CatalogState::Ready(ref index) = self.catalog_state {
+            if let Some(family) = index.family_for_model(&self.selected_model) {
+                return Some(family.to_ascii_lowercase());
             }
         }
+        infer_asic_family(&self.selected_model)
+    }
+
+    pub(crate) fn active_asic_family_state(&self) -> Option<&FamilyCatalogState> {
+        let family = self.active_asic_family()?;
+        self.asic_families.get(&family)
     }
 
     pub(crate) fn has_ready_firmware(&self) -> bool {

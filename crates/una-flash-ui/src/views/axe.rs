@@ -103,8 +103,12 @@ impl Flasher {
         self.model_filter_row(ui, ctx);
         ui.add_space(8.0);
 
+        if matches!(self.axe_catalog_state, AxeCatalogState::Idle) {
+            self.ensure_active_catalog_loaded(ctx);
+        }
+
         let catalog = match &self.axe_catalog_state {
-            AxeCatalogState::Loading => {
+            AxeCatalogState::Idle | AxeCatalogState::Loading => {
                 theme::surface_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {

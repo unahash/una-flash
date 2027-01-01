@@ -98,12 +98,57 @@ impl Flasher {
                             .size(11.0)
                             .strong(),
                     );
-                    for model in antminer {
-                        ui.selectable_value(
-                            &mut self.selected_model,
-                            model.id.clone(),
-                            &model.name,
-                        );
+                    let mut seen_families: Vec<String> = Vec::new();
+                    for model in &antminer {
+                        if !seen_families
+                            .iter()
+                            .any(|f| f.eq_ignore_ascii_case(&model.family_id))
+                        {
+                            seen_families.push(model.family_id.clone());
+                        }
+                    }
+                    for family in &seen_families {
+                        let family_models: Vec<_> = antminer
+                            .iter()
+                            .copied()
+                            .filter(|m| m.family_id.eq_ignore_ascii_case(family))
+                            .collect();
+                        if let Some(first) = family_models.first() {
+                            if !first.channels.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new(family.to_ascii_uppercase())
+                                            .color(theme::TEXT_MUTED)
+                                            .size(10.5)
+                                            .strong(),
+                                    );
+                                    if let Some(ver) = first.channels.get("stable") {
+                                        theme::badge_pill(
+                                            ui,
+                                            &format!("v{ver}"),
+                                            theme::SUCCESS_TINT,
+                                            theme::SUCCESS,
+                                        );
+                                    }
+                                    if let Some(ver) = first.channels.get("rc") {
+                                        theme::badge_pill(
+                                            ui,
+                                            &format!("rc {ver}"),
+                                            theme::AMBER_TINT,
+                                            theme::AMBER,
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                        for model in family_models {
+                            ui.selectable_value(
+                                &mut self.selected_model,
+                                model.id.clone(),
+                                &model.name,
+                            );
+                        }
                     }
                 }
 
@@ -152,6 +197,7 @@ impl Flasher {
                     }
                 }
             }
+            self.ensure_active_catalog_loaded(ctx);
         }
     }
 

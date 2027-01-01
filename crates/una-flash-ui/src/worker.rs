@@ -1,6 +1,6 @@
 use crate::app::{
     ActiveDownload, AxeCatalogState, AxeDownloadTarget, AxeDownloadedBundle, CatalogState, Event,
-    Flasher,
+    FamilyCatalogState, Flasher,
 };
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
@@ -14,7 +14,8 @@ use crate::model::AxeUsbMode;
 #[cfg(target_os = "android")]
 use crate::model::FileSlot;
 use crate::model::{
-    is_axe_model, stage_index, AxeFileSlot, Checked, Document, Operation, TargetFamily,
+    detect_asic_family, is_axe_model, stage_index, AxeFileSlot, Checked, Document, Operation,
+    SourceMode, TargetFamily,
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -22,59 +23,121 @@ use serde_json::Value;
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 use una_flash_core::catalog::{
-    self, CatalogV1, CatalogV2, Esp32Release, FlashReleaseEntry, FlashReleases, CURRENT_VERSION,
+    self, CatalogIndex, Esp32Release, FlashReleaseEntry, FlashReleases, CURRENT_VERSION,
 };
 use una_flash_core::esp32;
 
 impl Flasher {
     pub(crate) fn refresh_catalog(&mut self, ctx: &egui::Context) {
+        self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        let generation = self.catalog_generation;
         self.catalog_state = CatalogState::Loading;
-        self.refresh_axe_catalog(ctx);
+        self.asic_families.clear();
+        self.axe_catalog_state = AxeCatalogState::Idle;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let origin = catalog::catalog_origin();
-            let result = (|| -> Result<(CatalogV1, CatalogV2, FlashReleases)> {
-                let v1_res = catalog::fetch_manual_nand_catalog(&origin);
-                let v2_res = catalog::fetch_catalog(&origin);
-                let (v1, v2) = match (v1_res, v2_res) {
-                    (Ok(v1), Ok(v2)) => (v1, v2),
-                    (Ok(v1), Err(_)) => (
-                        v1,
-                        CatalogV2 {
-                            schema_version: 2,
-                            models: Vec::new(),
-                            core_versions: Vec::new(),
-                            firmwares: Vec::new(),
-                            modules: Vec::new(),
-                        },
-                    ),
-                    (Err(_), Ok(v2)) => (
-                        CatalogV1 {
-                            schema_version: 1,
-                            models: Vec::new(),
-                            releases: Vec::new(),
-                        },
-                        v2,
-                    ),
-                    (Err(e1), Err(_)) => return Err(e1),
+            catalog::invalidate_catalog_cache(&origin);
+            let result = (|| -> Result<(CatalogIndex, Option<FlashReleases>)> {
+                let index = catalog::fetch_catalog_index(&origin)?;
+                let releases = if index.sections.contains_key("unaflash")
+                    || index
+                        .sections
+                        .values()
+                        .any(|s| s.kind.eq_ignore_ascii_case("tool"))
+                {
+                    catalog::fetch_flash_releases(&origin, Some(&index)).ok()
+                } else {
+                    None
                 };
-                let releases = catalog::fetch_flash_releases(&origin).unwrap_or_default();
-                Ok((v1, v2, releases))
+                Ok((index, releases))
             })();
-            let _ = tx.send(Event::CatalogLoaded(result));
+            let _ = tx.send(Event::CatalogIndexLoaded { generation, result });
             ctx.request_repaint();
         });
     }
 
+    pub(crate) fn ensure_active_catalog_loaded(&mut self, ctx: &egui::Context) {
+        match self.target_family {
+            TargetFamily::AntminerZ15 => {
+                if self.source_mode != SourceMode::Catalog {
+                    return;
+                }
+                if let Some(family) = self.active_asic_family() {
+                    self.ensure_asic_family_loaded(&family, ctx);
+                }
+            }
+            TargetFamily::UnaAxe => {
+                if self.axe.source_mode != SourceMode::Catalog {
+                    return;
+                }
+                if matches!(self.axe_catalog_state, AxeCatalogState::Idle)
+                    && !matches!(self.catalog_state, CatalogState::Loading)
+                {
+                    self.refresh_axe_catalog(ctx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ensure_asic_family_loaded(&mut self, family: &str, ctx: &egui::Context) {
+        let family_key = family.trim().to_ascii_lowercase();
+        if family_key.is_empty() || self.asic_families.contains_key(&family_key) {
+            return;
+        }
+        self.load_asic_family(family_key, ctx);
+    }
+
+    pub(crate) fn load_asic_family(&mut self, family: String, ctx: &egui::Context) {
+        let CatalogState::Ready(ref index) = self.catalog_state else {
+            return;
+        };
+        let family_key = family.trim().to_ascii_lowercase();
+        if family_key.is_empty() {
+            return;
+        }
+        let index = index.clone();
+        let generation = self.catalog_generation;
+        self.asic_families
+            .insert(family_key.clone(), FamilyCatalogState::Loading);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let origin = catalog::catalog_origin();
+            let result = catalog::fetch_asic_family_catalog(&origin, &index, &family_key);
+            let _ = tx.send(Event::AsicFamilyLoaded {
+                generation,
+                family: family_key,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn handle_detected_asic_model(&mut self, detected: &str, ctx: &egui::Context) {
+        let detected_family = match &self.catalog_state {
+            CatalogState::Ready(index) => detect_asic_family(detected, index),
+            CatalogState::Loading | CatalogState::Offline(_) => None,
+        };
+        if let Some(family) = detected_family {
+            self.ensure_asic_family_loaded(&family, ctx);
+        }
+    }
+
     pub(crate) fn refresh_axe_catalog(&mut self, ctx: &egui::Context) {
+        let generation = self.catalog_generation;
+        let index = match &self.catalog_state {
+            CatalogState::Ready(idx) => Some(idx.clone()),
+            CatalogState::Loading | CatalogState::Offline(_) => None,
+        };
         self.axe_catalog_state = AxeCatalogState::Loading;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let origin = catalog::catalog_origin();
-            let result = catalog::fetch_esp32_catalog(&origin);
-            let _ = tx.send(Event::AxeCatalogLoaded(result));
+            let result = catalog::fetch_esp32_catalog(&origin, index.as_ref());
+            let _ = tx.send(Event::AxeCatalogLoaded { generation, result });
             ctx.request_repaint();
         });
     }
@@ -674,7 +737,7 @@ impl Flasher {
         Ok(())
     }
 
-    pub(crate) fn poll(&mut self) {
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
         let s = strings(self.lang);
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -701,6 +764,11 @@ impl Flasher {
                     }
                     if let Err(err) = result.and_then(|v| self.finished(op, v)) {
                         self.fail(format!("{err:#}"));
+                    } else if op == Operation::Check {
+                        if let Some(detected_model) = self.checked.as_ref().map(|c| c.model.clone())
+                        {
+                            self.handle_detected_asic_model(&detected_model, ctx);
+                        }
                     }
                 }
                 Event::RebootDone(result) => {
@@ -725,46 +793,59 @@ impl Flasher {
                         }
                     }
                 }
-                Event::CatalogLoaded(result) => match result {
-                    Ok((v1, v2, releases)) => {
-                        let has_selected = v1
-                            .models
-                            .iter()
-                            .any(|m| m.id.eq_ignore_ascii_case(&self.selected_model))
-                            || v2
-                                .models
+                Event::CatalogIndexLoaded { generation, result } => {
+                    if generation != self.catalog_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok((index, releases)) => {
+                            if let Some(releases) = releases {
+                                self.self_update = Some(catalog::check_self_update(
+                                    CURRENT_VERSION,
+                                    catalog::current_platform(),
+                                    &releases,
+                                ));
+                            }
+                            self.catalog_state = CatalogState::Ready(index);
+                            let models = self.all_models();
+                            let has_selected = models
                                 .iter()
                                 .any(|m| m.id.eq_ignore_ascii_case(&self.selected_model))
-                            || is_axe_model(&self.selected_model, &v2.models);
-                        if !has_selected {
-                            let find = |id: &str| {
-                                v1.models.iter().any(|m| m.id == id)
-                                    || v2.models.iter().any(|m| m.id == id)
-                            };
-                            if find("z15e") {
-                                self.selected_model = "z15e".into();
-                            } else if let Some(first) = v1.models.first() {
-                                self.selected_model = first.id.clone();
-                            } else if let Some(first) = v2.models.first() {
-                                self.selected_model = first.id.clone();
+                                || is_axe_model(&self.selected_model, &models);
+                            if !has_selected {
+                                if models.iter().any(|m| m.id.eq_ignore_ascii_case("z15e")) {
+                                    self.selected_model = "z15e".into();
+                                } else if let Some(first) = models.first() {
+                                    self.selected_model = first.id.clone();
+                                }
                             }
+                            self.target_family = if is_axe_model(&self.selected_model, &models) {
+                                TargetFamily::UnaAxe
+                            } else {
+                                TargetFamily::AntminerZ15
+                            };
+                            self.ensure_active_catalog_loaded(ctx);
                         }
-                        self.target_family = if is_axe_model(&self.selected_model, &v2.models) {
-                            TargetFamily::UnaAxe
-                        } else {
-                            TargetFamily::AntminerZ15
-                        };
-                        self.self_update = Some(catalog::check_self_update(
-                            CURRENT_VERSION,
-                            catalog::current_platform(),
-                            &releases,
-                        ));
-                        self.catalog_state = CatalogState::Ready { v1, v2 };
+                        Err(err) => {
+                            self.catalog_state = CatalogState::Offline(format!("{err:#}"));
+                            self.ensure_active_catalog_loaded(ctx);
+                        }
                     }
-                    Err(err) => {
-                        self.catalog_state = CatalogState::Offline(format!("{err:#}"));
+                }
+                Event::AsicFamilyLoaded {
+                    generation,
+                    family,
+                    result,
+                } => {
+                    if generation != self.catalog_generation {
+                        continue;
                     }
-                },
+                    let state = match result {
+                        Ok(cat) => FamilyCatalogState::Ready(cat),
+                        Err(err) => FamilyCatalogState::Offline(format!("{err:#}")),
+                    };
+                    self.asic_families.insert(family, state);
+                }
                 #[cfg(not(target_os = "android"))]
                 Event::SdPrepared { dest, result } => {
                     self.sd_busy = false;
@@ -828,14 +909,19 @@ impl Flasher {
                         }
                     }
                 }
-                Event::AxeCatalogLoaded(result) => match result {
-                    Ok(cat) => {
-                        self.axe_catalog_state = AxeCatalogState::Ready(cat);
+                Event::AxeCatalogLoaded { generation, result } => {
+                    if generation != self.catalog_generation {
+                        continue;
                     }
-                    Err(err) => {
-                        self.axe_catalog_state = AxeCatalogState::Offline(format!("{err:#}"));
+                    match result {
+                        Ok(cat) => {
+                            self.axe_catalog_state = AxeCatalogState::Ready(cat);
+                        }
+                        Err(err) => {
+                            self.axe_catalog_state = AxeCatalogState::Offline(format!("{err:#}"));
+                        }
                     }
-                },
+                }
                 #[cfg(not(target_os = "android"))]
                 Event::AxePortsLoaded(result) => match result {
                     Ok(ports) => {

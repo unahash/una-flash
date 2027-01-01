@@ -1,4 +1,4 @@
-use crate::app::{AxeCatalogState, CatalogState, Flasher};
+use crate::app::{AxeCatalogState, CatalogState, FamilyCatalogState, Flasher};
 use crate::i18n::{strings, Lang};
 use crate::model::{dock_status_summary, AxeFlashMethod, Operation, TargetFamily};
 use crate::theme;
@@ -53,9 +53,14 @@ impl Flasher {
                 let loading = match self.target_family {
                     TargetFamily::AntminerZ15 => {
                         matches!(self.catalog_state, CatalogState::Loading)
+                            || matches!(
+                                self.active_asic_family_state(),
+                                Some(FamilyCatalogState::Loading)
+                            )
                     }
                     TargetFamily::UnaAxe => {
-                        matches!(self.axe_catalog_state, AxeCatalogState::Loading)
+                        matches!(self.catalog_state, CatalogState::Loading)
+                            || matches!(self.axe_catalog_state, AxeCatalogState::Loading)
                     }
                 };
                 if ui
@@ -110,38 +115,41 @@ impl Flasher {
                 }
 
                 match self.target_family {
-                    TargetFamily::AntminerZ15 => match &self.catalog_state {
-                        CatalogState::Loading => {
-                            theme::status_dot_pill(
-                                ui,
-                                theme::AMBER,
-                                s.syncing,
-                                theme::BG_CARD,
-                                theme::TEXT_SECONDARY,
-                            );
+                    TargetFamily::AntminerZ15 => {
+                        match (&self.catalog_state, self.active_asic_family_state()) {
+                            (CatalogState::Loading, _) | (_, Some(FamilyCatalogState::Loading)) => {
+                                theme::status_dot_pill(
+                                    ui,
+                                    theme::AMBER,
+                                    s.syncing,
+                                    theme::BG_CARD,
+                                    theme::TEXT_SECONDARY,
+                                );
+                            }
+                            (CatalogState::Offline(reason), _)
+                            | (_, Some(FamilyCatalogState::Offline(reason))) => {
+                                theme::status_dot_pill(
+                                    ui,
+                                    theme::CRIMSON,
+                                    s.offline,
+                                    theme::CRIMSON_TINT,
+                                    theme::CRIMSON,
+                                )
+                                .on_hover_text(reason);
+                            }
+                            (CatalogState::Ready(_), _) => {
+                                theme::status_dot_pill(
+                                    ui,
+                                    theme::SUCCESS,
+                                    "unahash.com",
+                                    theme::BG_CARD,
+                                    theme::TEXT_PRIMARY,
+                                );
+                            }
                         }
-                        CatalogState::Ready { .. } => {
-                            theme::status_dot_pill(
-                                ui,
-                                theme::SUCCESS,
-                                "unahash.com",
-                                theme::BG_CARD,
-                                theme::TEXT_PRIMARY,
-                            );
-                        }
-                        CatalogState::Offline(reason) => {
-                            theme::status_dot_pill(
-                                ui,
-                                theme::CRIMSON,
-                                s.offline,
-                                theme::CRIMSON_TINT,
-                                theme::CRIMSON,
-                            )
-                            .on_hover_text(reason);
-                        }
-                    },
+                    }
                     TargetFamily::UnaAxe => match &self.axe_catalog_state {
-                        AxeCatalogState::Loading => {
+                        AxeCatalogState::Idle | AxeCatalogState::Loading => {
                             theme::status_dot_pill(
                                 ui,
                                 theme::AMBER,

@@ -1,4 +1,4 @@
-use crate::app::{CatalogState, Flasher};
+use crate::app::{CatalogState, FamilyCatalogState, Flasher};
 #[cfg(not(target_os = "android"))]
 use crate::desktop;
 use crate::i18n::strings;
@@ -8,7 +8,7 @@ use eframe::egui;
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
-use una_flash_core::catalog::{CatalogV1, ManualNandRelease};
+use una_flash_core::catalog::AsicChannelRelease;
 
 impl Flasher {
     pub(super) fn catalog_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -19,7 +19,7 @@ impl Flasher {
         self.model_filter_row(ui, ctx);
         ui.add_space(8.0);
 
-        let (catalog_v1, catalog_v2) = match &self.catalog_state {
+        let index = match &self.catalog_state {
             CatalogState::Loading => {
                 theme::surface_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -68,7 +68,70 @@ impl Flasher {
                 }
                 return;
             }
-            CatalogState::Ready { v1, v2 } => (v1.clone(), v2.clone()),
+            CatalogState::Ready(index) => index.clone(),
+        };
+
+        let Some(family) = index
+            .family_for_model(&self.selected_model)
+            .map(str::to_ascii_lowercase)
+            .or_else(|| model::infer_asic_family(&self.selected_model))
+        else {
+            self.render_no_zip_card(ui);
+            return;
+        };
+
+        self.ensure_asic_family_loaded(&family, ctx);
+
+        let family_catalog = match self.asic_families.get(&family) {
+            None | Some(FamilyCatalogState::Loading) => {
+                theme::surface_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(s.loading_catalog)
+                                .color(theme::TEXT_SECONDARY)
+                                .size(12.5),
+                        );
+                    });
+                });
+                return;
+            }
+            Some(FamilyCatalogState::Offline(err)) => {
+                let err_msg = err.clone();
+                let mut retry = false;
+                let mut switch_local = false;
+                theme::banner_frame(theme::CRIMSON_TINT, theme::CRIMSON_BORDER).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        RichText::new(s.catalog_unavailable)
+                            .color(theme::TEXT_PRIMARY)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(&err_msg)
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::compact_button(s.retry)).clicked() {
+                            retry = true;
+                        }
+                        if ui.add(theme::compact_button(s.local_zip)).clicked() {
+                            switch_local = true;
+                        }
+                    });
+                });
+                if retry {
+                    self.load_asic_family(family, ctx);
+                }
+                if switch_local {
+                    self.source_mode = SourceMode::Local;
+                }
+                return;
+            }
+            Some(FamilyCatalogState::Ready(cat)) => cat.clone(),
         };
 
         if let Some(err) = &self.download_error {
@@ -86,37 +149,26 @@ impl Flasher {
             ui.add_space(6.0);
         }
 
-        let mut matching_v1: Vec<_> = catalog_v1
-            .releases
-            .iter()
-            .filter(|r| {
-                r.matches_model(&self.selected_model)
-                    && self.channel_filter.matches(&r.channel)
-                    && (r.kind.eq_ignore_ascii_case("manual-nand")
-                        || r.url.to_ascii_lowercase().ends_with(".zip"))
-            })
-            .collect();
-        matching_v1.sort_by(|a, b| model::compare_releases_desc(a, b));
-
-        let matching_ota_firmwares: Vec<_> = catalog_v2
-            .firmwares
-            .iter()
-            .filter(|fw| {
-                fw.matches_model(&self.selected_model, &catalog_v2.models)
-                    && self.channel_filter.matches(&fw.channel)
-            })
+        let model_label = model::format_asic_model_name(&self.selected_model);
+        let matching_releases: Vec<(&str, &AsicChannelRelease)> = family_catalog
+            .ordered_releases()
+            .into_iter()
+            .filter(|(channel, _)| self.channel_filter.matches(channel))
             .collect();
 
         let mut download_trigger = None;
         #[cfg(not(target_os = "android"))]
         let mut prepare_sd_trigger: Option<(PathBuf, String)> = None;
 
-        if let Some((latest, older)) = matching_v1.split_first() {
+        if let Some(((featured_ch, featured_rel), others)) = matching_releases.split_first() {
+            let is_recommended = featured_ch.eq_ignore_ascii_case("stable");
             self.render_featured_release_card(
                 ui,
-                latest,
-                &catalog_v1,
-                true,
+                &family_catalog.family,
+                &model_label,
+                featured_ch,
+                featured_rel,
+                is_recommended,
                 &mut download_trigger,
                 #[cfg(not(target_os = "android"))]
                 &mut prepare_sd_trigger,
@@ -127,13 +179,20 @@ impl Flasher {
 
             ui.add_space(8.0);
 
-            if !older.is_empty() {
-                let title = format!("{} ({})", s.older_versions_label, older.len());
+            if !others.is_empty() {
+                let title = format!("{} ({})", s.older_versions_label, others.len());
                 theme::drawer_header(ui, &title, &mut self.show_older_versions);
                 if self.show_older_versions {
                     ui.add_space(6.0);
-                    for r in older {
-                        self.render_compact_release_row(ui, r, &catalog_v1, &mut download_trigger);
+                    for (ch, rel) in others {
+                        self.render_compact_release_row(
+                            ui,
+                            &family_catalog.family,
+                            &model_label,
+                            ch,
+                            rel,
+                            &mut download_trigger,
+                        );
                         ui.add_space(4.0);
                     }
                     ui.add_space(4.0);
@@ -142,65 +201,18 @@ impl Flasher {
                 }
             }
         } else {
-            theme::surface_frame().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(s.no_zip_title)
-                        .color(theme::TEXT_PRIMARY)
-                        .strong()
-                        .size(13.0),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(s.no_zip_body)
-                        .color(theme::TEXT_SECONDARY)
-                        .size(12.0),
-                );
-                ui.add_space(6.0);
-                if ui
-                    .add(theme::secondary_button_sized(s.choose_local_zip, 30.0))
-                    .clicked()
-                {
-                    self.source_mode = SourceMode::Local;
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        self.picker = Some((
-                            FileSlot::Firmware,
-                            desktop::Picker::new_for_slot(
-                                &self.form.firmware.location,
-                                FileSlot::Firmware,
-                            ),
-                        ));
-                    }
-                    #[cfg(target_os = "android")]
-                    if let Err(e) = self.mobile.pick(FileSlot::Firmware) {
-                        self.fail(e);
-                    }
-                }
-            });
+            self.render_no_zip_card(ui);
             ui.add_space(8.0);
         }
 
-        let matching_modules: Vec<_> = catalog_v2
-            .modules
+        let matching_rootfs: Vec<(&str, &AsicChannelRelease, u64)> = matching_releases
             .iter()
-            .filter(|m| {
-                m.matches_model(&self.selected_model, &catalog_v2.models)
-                    && self.channel_filter.matches(&m.artifact.channel)
-            })
-            .collect();
-        let matching_cores: Vec<_> = catalog_v2
-            .core_versions
-            .iter()
-            .filter(|c| self.channel_filter.matches(&c.artifact.channel))
+            .filter_map(|(ch, rel)| rel.rootfs.as_ref().map(|rf| (*ch, *rel, rf.size)))
             .collect();
 
-        if !matching_cores.is_empty()
-            || !matching_modules.is_empty()
-            || !matching_ota_firmwares.is_empty()
-        {
-            theme::drawer_header(ui, s.ota_components_title, &mut self.show_v2_components);
-            if self.show_v2_components {
+        if !matching_rootfs.is_empty() {
+            theme::drawer_header(ui, s.ota_components_title, &mut self.show_ota_components);
+            if self.show_ota_components {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(s.ota_components_note)
@@ -208,37 +220,15 @@ impl Flasher {
                         .size(11.0),
                 );
                 ui.add_space(4.0);
-                for fw in &matching_ota_firmwares {
+                for (channel, rel, size) in matching_rootfs {
                     Self::ota_component_row(
                         ui,
-                        "OTA .tar",
+                        "OTA rootfs",
                         theme::SKY_TINT,
                         theme::SKY,
-                        &format!("{} · v{}", fw.target_label(&catalog_v2.models), fw.version),
-                        &fw.channel,
-                        fw.size,
-                    );
-                }
-                for core in &matching_cores {
-                    Self::ota_component_row(
-                        ui,
-                        "Core",
-                        theme::ORANGE_TINT,
-                        theme::ORANGE,
-                        &format!("{} · v{}", core.id, core.version),
-                        &core.artifact.channel,
-                        core.artifact.size,
-                    );
-                }
-                for module in &matching_modules {
-                    Self::ota_component_row(
-                        ui,
-                        "Module",
-                        theme::BG_CARD,
-                        theme::TEXT_SECONDARY,
-                        &format!("{} · v{}", module.name, module.version),
-                        &module.artifact.channel,
-                        module.artifact.size,
+                        &format!("{model_label} · v{}", rel.version),
+                        channel,
+                        size,
                     );
                 }
             }
@@ -251,6 +241,46 @@ impl Flasher {
         if let Some((firmware, sha256)) = prepare_sd_trigger {
             self.sd_picker = Some((firmware, sha256, desktop::Picker::new_for_sd()));
         }
+    }
+
+    fn render_no_zip_card(&mut self, ui: &mut egui::Ui) {
+        let s = strings(self.lang);
+        theme::surface_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(s.no_zip_title)
+                    .color(theme::TEXT_PRIMARY)
+                    .strong()
+                    .size(13.0),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(s.no_zip_body)
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            );
+            ui.add_space(6.0);
+            if ui
+                .add(theme::secondary_button_sized(s.choose_local_zip, 30.0))
+                .clicked()
+            {
+                self.source_mode = SourceMode::Local;
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.picker = Some((
+                        FileSlot::Firmware,
+                        desktop::Picker::new_for_slot(
+                            &self.form.firmware.location,
+                            FileSlot::Firmware,
+                        ),
+                    ));
+                }
+                #[cfg(target_os = "android")]
+                if let Err(e) = self.mobile.pick(FileSlot::Firmware) {
+                    self.fail(e);
+                }
+            }
+        });
     }
 
     fn ota_component_row(
@@ -291,20 +321,25 @@ impl Flasher {
         ui.add_space(3.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_featured_release_card(
         &self,
         ui: &mut egui::Ui,
-        r: &ManualNandRelease,
-        catalog_v1: &CatalogV1,
+        family: &str,
+        model_label: &str,
+        channel: &str,
+        r: &AsicChannelRelease,
         is_recommended: bool,
         dl_out: &mut Option<(String, String, String, String, u64)>,
         #[cfg(not(target_os = "android"))] sd_out: &mut Option<(PathBuf, String)>,
     ) {
         let s = strings(self.lang);
-        let is_selected = self.verified_catalog_id.as_deref() == Some(r.id.as_str())
-            && self.form.sha256.eq_ignore_ascii_case(&r.sha256)
+        let release_id = format!("{family}-{channel}-{}", r.version);
+        let nand = &r.manual_nand;
+        let is_selected = self.verified_catalog_id.as_deref() == Some(release_id.as_str())
+            && self.form.sha256.eq_ignore_ascii_case(&nand.sha256)
             && !self.form.firmware.location.is_empty();
-        let active_dl = self.active_download.as_ref().filter(|d| d.id == r.id);
+        let active_dl = self.active_download.as_ref().filter(|d| d.id == release_id);
 
         let frame = if is_selected {
             theme::selected_orange_frame()
@@ -316,16 +351,12 @@ impl Flasher {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
-                    RichText::new(format!(
-                        "{} · v{}",
-                        r.model_label(&catalog_v1.models),
-                        r.version
-                    ))
-                    .color(theme::TEXT_PRIMARY)
-                    .size(14.5)
-                    .strong(),
+                    RichText::new(format!("{model_label} · v{}", r.version))
+                        .color(theme::TEXT_PRIMARY)
+                        .size(14.5)
+                        .strong(),
                 );
-                theme::channel_pill(ui, &r.channel);
+                theme::channel_pill(ui, channel);
                 if is_recommended {
                     theme::badge_pill(ui, s.recommended, theme::ORANGE_TINT, theme::ORANGE);
                 }
@@ -335,19 +366,19 @@ impl Flasher {
                 RichText::new(format!(
                     "{} · {}",
                     s.full_install_subtitle,
-                    theme::human_size(r.size)
+                    theme::human_size(nand.size)
                 ))
                 .color(theme::TEXT_SECONDARY)
                 .size(12.0),
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(format!("SHA-256: {}", theme::short_sha(&r.sha256)))
+                RichText::new(format!("SHA-256: {}", theme::short_sha(&nand.sha256)))
                     .color(theme::TEXT_MUTED)
                     .monospace()
                     .size(11.5),
             )
-            .on_hover_text(&r.sha256);
+            .on_hover_text(&nand.sha256);
 
             ui.add_space(10.0);
 
@@ -416,16 +447,11 @@ impl Flasher {
                     .clicked()
                 {
                     *dl_out = Some((
-                        r.id.clone(),
-                        format!(
-                            "{} v{} ({})",
-                            r.model_label(&catalog_v1.models),
-                            r.version,
-                            r.channel
-                        ),
-                        r.url.clone(),
-                        r.sha256.clone(),
-                        r.size,
+                        release_id,
+                        format!("{model_label} v{} ({channel})", r.version),
+                        nand.url.clone(),
+                        nand.sha256.clone(),
+                        nand.size,
                     ));
                 }
             }
@@ -435,15 +461,19 @@ impl Flasher {
     fn render_compact_release_row(
         &self,
         ui: &mut egui::Ui,
-        r: &ManualNandRelease,
-        catalog_v1: &CatalogV1,
+        family: &str,
+        model_label: &str,
+        channel: &str,
+        r: &AsicChannelRelease,
         dl_out: &mut Option<(String, String, String, String, u64)>,
     ) {
         let s = strings(self.lang);
-        let is_selected = self.verified_catalog_id.as_deref() == Some(r.id.as_str())
-            && self.form.sha256.eq_ignore_ascii_case(&r.sha256)
+        let release_id = format!("{family}-{channel}-{}", r.version);
+        let nand = &r.manual_nand;
+        let is_selected = self.verified_catalog_id.as_deref() == Some(release_id.as_str())
+            && self.form.sha256.eq_ignore_ascii_case(&nand.sha256)
             && !self.form.firmware.location.is_empty();
-        let active_dl = self.active_download.as_ref().filter(|d| d.id == r.id);
+        let active_dl = self.active_download.as_ref().filter(|d| d.id == release_id);
 
         let bg = if is_selected {
             theme::ORANGE_TINT
@@ -469,9 +499,9 @@ impl Flasher {
                             .strong()
                             .size(12.0),
                     );
-                    theme::channel_pill(ui, &r.channel);
+                    theme::channel_pill(ui, channel);
                     ui.label(
-                        RichText::new(theme::human_size(r.size))
+                        RichText::new(theme::human_size(nand.size))
                             .color(theme::TEXT_MUTED)
                             .monospace()
                             .size(11.0),
@@ -489,16 +519,11 @@ impl Flasher {
                             .clicked()
                         {
                             *dl_out = Some((
-                                r.id.clone(),
-                                format!(
-                                    "{} v{} ({})",
-                                    r.model_label(&catalog_v1.models),
-                                    r.version,
-                                    r.channel
-                                ),
-                                r.url.clone(),
-                                r.sha256.clone(),
-                                r.size,
+                                release_id,
+                                format!("{model_label} v{} ({channel})", r.version),
+                                nand.url.clone(),
+                                nand.sha256.clone(),
+                                nand.size,
                             ));
                         }
                     });

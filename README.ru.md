@@ -2,7 +2,7 @@
 
 [English version](README.md)
 
-UNA Flash — графический установщик, который записывает проверенные выпуски [UNA OS](https://github.com/unahash/una-os) (`manual-nand` ZIP) в NAND контроллеров Antminer Z15 / Z15e / Z15j через аутентифицированный SSH (а также подготавливает загрузочные SD-карты FAT32) и прошивает [UNA Axe](https://github.com/unahash/una-axe) на майнеры Bitaxe / NerdQAxe++ (ESP32-S3) по COM / USB-C или Wi-Fi HTTP OTA. Приложение синхронизируется напрямую с OCI-индексом `https://hub.unahash.com` (`una/catalog/index:latest`: `catalog-v1.json`, `catalog-v2.json`, `una-axe.json` и `unaflash.json`), проверяет криптографическую подпись Ed25519, размер и SHA-256 каждого артефакта и умеет проверять наличие собственных обновлений. SSH-клиент встроен в приложение (чистый Rust, без OpenSSL).
+UNA Flash — графический установщик, который записывает проверенные выпуски [UNA OS](https://github.com/unahash/una-os) (`manual-nand` ZIP) в NAND контроллеров Antminer Z15 / Z15e / Z15j / Z11 через аутентифицированный SSH (а также подготавливает загрузочные SD-карты FAT32) и прошивает [UNA Axe](https://github.com/unahash/una-axe) на майнеры Bitaxe / NerdQAxe++ (ESP32-S3) по COM / USB-C или Wi-Fi HTTP OTA. Приложение синхронизируется напрямую с OCI-индексом `https://hub.unahash.com` (`una/catalog/index:latest`: `index.json`, по запросу `asic-<family>.json`, `una-axe.json` и `unaflash.json`), проверяет криптографическую подпись Ed25519, размер и SHA-256 каждого артефакта и умеет проверять наличие собственных обновлений. SSH-клиент встроен в приложение (чистый Rust, без OpenSSL).
 
 ## Скачать и запустить
 
@@ -20,14 +20,14 @@ UNA Flash — графический установщик, который зап
 
 ## Каталог unahash.com и проверка целостности
 
-При запуске UNA Flash запрашивает OCI-индекс `GET https://hub.unahash.com/v2/una/catalog/index/manifests/latest` (`Accept: application/vnd.oci.image.manifest.v1+json`) и загружает проверенные по размеру и SHA-256 слои:
-- `catalog-v1.json` — готовые к прошивке `manual-nand` ZIP-образы для Antminer Z15, Z15e и Z15j.
-- `catalog-v2.json` — список моделей, ядер (`coreVersions`), прошивок (`firmwares`) и модулей (`modules`) UNA OS.
-- `una-axe.json` — подписанные выпуски UNA Axe (ESP32-S3: NerdQAxe++, Bitaxe Gamma, Gamma Hex).
+При запуске UNA Flash запрашивает только корневой индекс `index.json` из OCI-индекса `GET https://hub.unahash.com/v2/una/catalog/index/manifests/latest` (`Accept: application/vnd.oci.image.manifest.v1+json`) и по запросу загружает проверенные по размеру и SHA-256 слои:
+- `index.json` — лёгкий корневой индекс (~1 КиБ) со списком семейств ASIC, каналов (`stable`/`rc`) и SHA-256 всех секций.
+- `asic-<family>.json` (например, `asic-z15.json`, `asic-z11.json`) — готовые к прошивке `manual-nand` ZIP и OTA `rootfs` конкретного семейства, загружается только при выборе или обнаружении этого семейства.
+- `una-axe.json` — подписанные выпуски UNA Axe (ESP32-S3: NerdQAxe++, Bitaxe Gamma, Gamma Hex), загружается при выборе UNA Axe.
 - `unaflash.json` — опубликованные версии UNA Flash для проверки обновлений (`windows-x64`, `linux-x86_64`, `macos-arm64`, `macos-x86_64`, `android`).
 
 Меры безопасности при загрузке и проверке:
-- В `una-flash-core` вшит официальный публичный ключ Ed25519 каталога релизов. Каталоги `catalog-v1.json`, `catalog-v2.json`, `una-axe.json` и `unaflash.json` проверяются в строгом режиме (fail-closed) по подписанному конверту `{"signed", "signature"}`.
+- В `una-flash-core` вшит официальный публичный ключ Ed25519 каталога релизов. Корневой `index.json` и все секции (`asic-<family>.json`, `una-axe.json`, `unaflash.json`) проверяются в строгом режиме (fail-closed) по SHA-256 из `index.json` и подписанному конверту `{"signed", "signature"}`.
 - Допускаются только хосты каталога `hub.unahash.com` и `unahash.com` и канонические HTTPS OCI blob-ссылки загрузки с `hub.unahash.com` (`/v2/<repo>/blobs/sha256:<digest>`).
 - HTTP-редиректы запрещены (`max_redirects(0)`), размеры ответов ограничены (каталог ≤ 2 МиБ, прошивка ≤ 96 МиБ).
 - Для локальных `manual-nand` ZIP-архивов по умолчанию требуется подписанный Ed25519-манифест (`manifest.json` + `manifest.sig`) с проверкой полных SHA-256 образов `bin/uramdisk.image.gz` и `uramdisk.image.gz`. Для собственных неподписанных тестовых сборок требуется явный флаг `--allow-unsigned-local` (или флажок-предупреждение в интерфейсе).
@@ -57,7 +57,7 @@ UNA Flash — графический установщик, который зап
 
 1. Выберите любую модель Bitaxe, NerdQAxe++ или Gamma Hex в выпадающем списке моделей в карточке **1 Прошивка**.
 2. Карточка **2 Подключение** автоматически переключится на **COM / USB** (по умолчанию на ПК) или **Wi-Fi OTA (HTTP)**.
-3. Скачайте проверенный выпуск из подписанного каталога `/releases/una-axe.json` или выберите локальные `.bin`-файлы во вкладке **Локальный .bin** (`Полный образ (0x0 — merged)` или 3 файла `Сохранить Wi-Fi и настройки (3 файла)`).
+3. Скачайте проверенный выпуск из подписанной секции `una-axe.json` или выберите локальные `.bin`-файлы во вкладке **Локальный .bin** (`Полный образ (0x0 — merged)` или 3 файла `Сохранить Wi-Fi и настройки (3 файла)`).
 4. Выберите COM-порт (или введите IP-адрес устройства для HTTP OTA) и нажмите **Прошить UNA Axe**.
 
 ## Внутренняя проверка архива (xtask)
